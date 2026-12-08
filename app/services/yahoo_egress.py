@@ -278,6 +278,10 @@ class BoundedYahooSession(BoundedSessionMixin, Session):
 
         response.close()
         response._content = b"".join(chunks)
+        try:
+            response.content = response._content
+        except Exception:
+            pass
         response._text = ""
         self._release_budget(body_budget, body_bytes)
         return response
@@ -388,6 +392,10 @@ class BoundedNSESession(BoundedSessionMixin, RequestsSession):
 
         response.close()
         response._content = b"".join(chunks)
+        try:
+            response.content = response._content
+        except Exception:
+            pass
         self._release_budget(body_budget, body_bytes)
         return response
 

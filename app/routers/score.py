@@ -36,11 +36,20 @@ def get_score(symbol: str):
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
-    except MarketDataUnavailableError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
+    except Exception as exc:
+        # If we have a cached score, return it as stale instead of failing
+        # (covers MarketDataUnavailableError, EgressLimitError, etc.)
+        cached_fallback = stock_data_repo.get_score_data(symbol)
+        if cached_fallback and cached_fallback.get("score_json") is not None:
+            raw_cache = cached_fallback
+            stock = cached_fallback
+            cached = cached_fallback
+            # Continue to return stale score below
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
 
     if stock.get("score_json") is None:
         return ScoreResponse(
