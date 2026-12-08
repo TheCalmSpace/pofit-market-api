@@ -223,7 +223,12 @@ class PerformanceService:
 							rows, market, snapshot_date, diagnostics
 						)
 					)
-					portfolio_nav = prev_nav * (1 + portfolio_daily_return)
+					if portfolio_daily_return is None:
+						# Missing prices - preserve last verified NAV
+						portfolio_nav = prev_nav
+						diagnostics["nav_step"] = "incomplete_missing_prices"
+					else:
+						portfolio_nav = prev_nav * (1 + portfolio_daily_return)
 					if benchmark_daily_return is None:
 						benchmark_nav = prev_bench_nav
 					else:
@@ -236,7 +241,11 @@ class PerformanceService:
 						rows, market, snapshot_date, diagnostics
 					)
 				)
-				portfolio_nav = prev_nav * (1 + portfolio_daily_return)
+				if portfolio_daily_return is None:
+					portfolio_nav = prev_nav
+					diagnostics["nav_step"] = "incomplete_missing_prices"
+				else:
+					portfolio_nav = prev_nav * (1 + portfolio_daily_return)
 				if benchmark_daily_return is None:
 					benchmark_nav = prev_bench_nav
 				else:
@@ -315,7 +324,7 @@ class PerformanceService:
 		portfolio_daily_return = (
 			sum(holding_daily_returns) / len(holding_daily_returns)
 			if holding_daily_returns
-			else 0.0
+			else None
 		)
 
 		benchmark_daily_return = None
