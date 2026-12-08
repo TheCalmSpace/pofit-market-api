@@ -204,14 +204,16 @@ class TestScoreSafety:
 
 
 class TestBankHandling:
+    @patch("app.routers.financials.market_service")
     @patch("app.routers.financials.stock_data_repo")
     @patch("app.routers.financials.yahoo_service")
     @patch("app.routers.financials.stock_repo")
-    def test_bank_financials_may_return_invalid_symbol(self, mock_repo, mock_yahoo, mock_data_repo):
+    def test_bank_financials_may_return_invalid_symbol(self, mock_repo, mock_yahoo, mock_data_repo, mock_market):
         from app.services.yahoo_service import SymbolNotFoundError
         mock_yahoo.get_financials.side_effect = SymbolNotFoundError("HDFCBANK")
         mock_repo.get_by_symbol.return_value = None
         mock_data_repo.get.return_value = None
+        mock_market.get_stock.side_effect = SymbolNotFoundError("HDFCBANK")
 
         response = client.get("/financials/HDFCBANK", headers=AUTH_HEADERS)
         assert response.status_code == 404
