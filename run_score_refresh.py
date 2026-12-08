@@ -1,4 +1,3 @@
-"""CLI entry point for score refresh worker."""
 import logging
 import sys
 
@@ -12,9 +11,6 @@ from app.services.score_refresh_worker import ScoreRefreshWorker
 
 if __name__ == "__main__":
     worker = ScoreRefreshWorker()
-    report = worker.run_batch()
-    print(f"Processed: {report['processed']}, Success: {report['success']}, Failed: {report['failed']}")
-    if report.get("errors"):
-        for e in report["errors"]:
-            print(f"  ERROR: {e}")
-    sys.exit(0 if report["failed"] == 0 else 1)
+    report = worker.run_multiple_batches()
+    print(f"Batches: {report['batches']}, Processed: {report['total_processed']}, Success: {report['total_success']}, Failed: {report['total_failed']}, Runtime: {report['runtime_seconds']}s")
+    sys.exit(0 if report['total_failed'] == 0 else 1)

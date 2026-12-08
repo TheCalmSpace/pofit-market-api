@@ -13,6 +13,9 @@ logger = logging.getLogger(__name__)
 
 BATCH_SIZE = int(os.getenv("SCORE_REFRESH_BATCH_SIZE", "10"))
 STALE_DAYS = int(os.getenv("SCORE_REFRESH_STALE_DAYS", "7"))
+LEASE_EXPIRY_MINUTES = int(os.getenv("SCORE_REFRESH_LEASE_MINUTES", "30"))
+MAX_BATCHES = int(os.getenv("SCORE_REFRESH_MAX_BATCHES", "5"))
+MAX_RUNTIME_SECONDS = int(os.getenv("SCORE_REFRESH_MAX_RUNTIME", "300"))
 
 
 def _queue_table_exists() -> bool:
@@ -24,20 +27,36 @@ def _queue_table_exists() -> bool:
 
 
 class ScoreRefreshWorker:
-    """Resumable, budget-aware score refresh worker using persistent queue."""
-
     def __init__(self) -> None:
         self.market_service = MarketDataService()
         self.use_queue = _queue_table_exists()
 
+    def recover_abandoned_locks(self) -> int:
+        if not self.use_queue:
+            return 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=LEASE_EXPIRY_MINUTES)).isoformat()
+        try:
+            r = (
+                supabase.table("score_refresh_queue")
+                .update({"status": "pending", "locked_by": None, "locked_at": None})
+                .eq("status", "processing")
+                .lt("locked_at", cutoff)
+                .execute()
+            )
+            count = len(r.data or [])
+            if count:
+                logger.info("Recovered %d abandoned locks", count)
+            return count
+        except Exception as e:
+            logger.warning("Failed to recover abandoned locks: %s", e)
+            return 0
+
     def get_pending_symbols(self, limit: int = BATCH_SIZE) -> List[str]:
-        """Get symbols that need refreshing, prioritised."""
         if self.use_queue:
             return self._get_pending_from_queue(limit)
         return self._get_pending_from_stock_data(limit)
 
     def _get_pending_from_queue(self, limit: int) -> List[str]:
-        """Get pending symbols from the queue table."""
         cutoff = datetime.now(timezone.utc).isoformat()
         r = (
             supabase.table("score_refresh_queue")
@@ -52,10 +71,7 @@ class ScoreRefreshWorker:
         return [row["symbol"] for row in (r.data or [])]
 
     def _get_pending_from_stock_data(self, limit: int) -> List[str]:
-        """Fallback: get pending symbols from stock_data table."""
         cutoff = (datetime.now(timezone.utc) - timedelta(days=STALE_DAYS)).isoformat()
-
-        # Priority 1: stocks without scores
         r = (
             supabase.table("stock_data")
             .select("symbol")
@@ -64,7 +80,6 @@ class ScoreRefreshWorker:
             .execute()
         )
         symbols = [row["symbol"] for row in (r.data or [])]
-
         if len(symbols) < limit:
             remaining = limit - len(symbols)
             r2 = (
@@ -76,15 +91,12 @@ class ScoreRefreshWorker:
                 .execute()
             )
             symbols.extend(row["symbol"] for row in (r2.data or []))
-
         return symbols[:limit]
 
     def _claim_job(self, symbol: str) -> bool:
-        """Atomically claim a job in the queue. Returns True if claimed."""
         if not self.use_queue:
             return True
         try:
-            # Try to update status to 'processing' only if currently pending/failed
             r = (
                 supabase.table("score_refresh_queue")
                 .update({"status": "processing", "locked_at": datetime.now(timezone.utc).isoformat(), "locked_by": "worker", "attempts": 1})
@@ -97,7 +109,6 @@ class ScoreRefreshWorker:
             return False
 
     def _complete_job(self, symbol: str, success: bool, error: str = None) -> None:
-        """Mark a job as completed or failed in the queue."""
         if not self.use_queue:
             return
         try:
@@ -109,7 +120,6 @@ class ScoreRefreshWorker:
                     "locked_at": None,
                 }).eq("symbol", symbol).execute()
             else:
-                # Schedule retry with backoff
                 retry_at = datetime.now(timezone.utc) + timedelta(minutes=30)
                 supabase.table("score_refresh_queue").update({
                     "status": "failed",
@@ -122,19 +132,15 @@ class ScoreRefreshWorker:
             logger.warning("Failed to update queue for %s: %s", symbol, e)
 
     def run_batch(self) -> Dict[str, Any]:
-        """Process one batch of stocks. Returns summary."""
         symbols = self.get_pending_symbols(BATCH_SIZE)
         if not symbols:
             return {"processed": 0, "success": 0, "failed": 0, "message": "No pending stocks"}
-
         success = 0
         failed = 0
         errors = []
-
         for symbol in symbols:
             if not self._claim_job(symbol):
                 continue
-
             try:
                 stock = self.market_service.get_stock(symbol)
                 if stock and stock.get("score_json"):
@@ -150,7 +156,6 @@ class ScoreRefreshWorker:
                 self._complete_job(symbol, False, f"{type(exc).__name__}: {exc}")
                 errors.append(f"{symbol}: {type(exc).__name__}: {str(exc)[:100]}")
                 logger.warning("Failed to refresh %s: %s", symbol, exc)
-
         return {
             "processed": len(symbols),
             "success": success,
@@ -158,4 +163,30 @@ class ScoreRefreshWorker:
             "symbols": symbols,
             "errors": errors[:10],
             "queue_mode": self.use_queue,
+        }
+
+    def run_multiple_batches(self) -> Dict[str, Any]:
+        start_time = time.time()
+        total_processed = 0
+        total_success = 0
+        total_failed = 0
+        batches = 0
+        self.recover_abandoned_locks()
+        while batches < MAX_BATCHES and (time.time() - start_time) < MAX_RUNTIME_SECONDS:
+            batch = self.run_batch()
+            if batch["processed"] == 0:
+                break
+            total_processed += batch["processed"]
+            total_success += batch["success"]
+            total_failed += batch["failed"]
+            batches += 1
+            if batch["failed"] == batch["processed"] and batch["processed"] > 0:
+                logger.warning("All stocks in batch failed, stopping")
+                break
+        return {
+            "batches": batches,
+            "total_processed": total_processed,
+            "total_success": total_success,
+            "total_failed": total_failed,
+            "runtime_seconds": round(time.time() - start_time, 1),
         }
