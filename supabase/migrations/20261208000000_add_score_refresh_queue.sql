@@ -20,3 +20,15 @@ CREATE INDEX IF NOT EXISTS idx_score_refresh_queue_status_priority
 
 CREATE INDEX IF NOT EXISTS idx_score_refresh_queue_symbol
     ON score_refresh_queue (symbol);
+
+-- Grant access to service_role
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.score_refresh_queue TO service_role;
+
+-- Enable RLS and create policy for service_role
+ALTER TABLE public.score_refresh_queue ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY service_role_all ON public.score_refresh_queue
+    FOR ALL
+    TO service_role
+    USING (true)
+    WITH CHECK (true);
