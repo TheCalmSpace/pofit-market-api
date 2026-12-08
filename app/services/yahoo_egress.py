@@ -1,5 +1,6 @@
 import sqlite3
 import tempfile
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -22,8 +23,7 @@ DAILY_BUDGET_DB = (
 # guarantee a global 100 MB ceiling across independent hosts or replicas.
 PROJECT_DAILY_EGRESS_BYTES = int(os.getenv("POFIT_DAILY_EGRESS_BYTES", "80000000"))
 PROJECT_ABSOLUTE_EGRESS_CEILING = 100_000_000
-import os
-PROJECT_DAILY_REQUESTS = int(os.getenv("POFIT_DAILY_REQUEST_LIMIT", "200"))
+PROJECT_DAILY_REQUESTS = int(os.getenv("POFIT_DAILY_REQUEST_LIMIT", "1000"))
 
 # Per-run caps for the shared sessions (conservative to leave room for concurrent users).
 SHARED_MAX_RESPONSE_BYTES = 5_000_000

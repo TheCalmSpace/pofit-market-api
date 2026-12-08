@@ -35,7 +35,34 @@ class MarketDataUnavailableError(MarketDataError):
     pass
 
 
+class YahooCircuitBreaker:
+    """Simple circuit breaker for Yahoo provider failures."""
+    def __init__(self, failure_threshold: int = 5, cooldown_seconds: float = 60.0):
+        self.failure_threshold = failure_threshold
+        self.cooldown_seconds = cooldown_seconds
+        self._failures = 0
+        self._opened_at = 0.0
+
+    def record_failure(self) -> None:
+        self._failures += 1
+        if self._failures >= self.failure_threshold:
+            self._opened_at = time.time()
+
+    def record_success(self) -> None:
+        self._failures = 0
+        self._opened_at = 0.0
+
+    def is_open(self) -> bool:
+        if self._failures < self.failure_threshold:
+            return False
+        if time.time() - self._opened_at >= self.cooldown_seconds:
+            # Half-open: allow one probe
+            return False
+        return True
+
+
 class YahooService:
+    _circuit_breaker = YahooCircuitBreaker()
     _MAX_TRANSIENT_RETRIES = 4
     _RETRY_DELAY_SECONDS = 1.0
     _VALID_PERIODS = {
@@ -544,6 +571,8 @@ class YahooService:
         return history_response
 
     def _get_info(self, ticker: Any, symbol: str) -> Dict[str, Any]:
+        if self._circuit_breaker.is_open():
+            raise MarketDataUnavailableError("Yahoo provider circuit breaker is open.")
         try:
             info = self._with_transient_retries(lambda: ticker.info)
             print("=" * 80)
@@ -556,6 +585,8 @@ class YahooService:
             # Preserve EgressLimitError distinctly (do not mask as MarketDataUnavailableError)
             if type(exc).__name__ == "EgressLimitError":
                 raise
+
+            self._circuit_breaker.record_failure()
 
             if self._looks_like_missing_symbol_error(exc):
                 raise SymbolNotFoundError(symbol) from exc
@@ -571,6 +602,7 @@ class YahooService:
         if not isinstance(info, dict):
             return {}
 
+        self._circuit_breaker.record_success()
         return info
 
     def _get_statement(
