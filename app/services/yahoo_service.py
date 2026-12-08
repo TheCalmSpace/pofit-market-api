@@ -179,6 +179,8 @@ class YahooService:
                 include_cultural_assets=False,
             )
         except Exception as exc:
+            if type(exc).__name__ == "EgressLimitError":
+                raise
             raise MarketDataUnavailableError("Unable to search Yahoo Finance right now.") from exc
 
         results: List[SearchResult] = []
@@ -229,6 +231,8 @@ class YahooService:
                 )
             )
         except Exception as exc:
+            if type(exc).__name__ == "EgressLimitError":
+                raise
             if self._looks_like_missing_symbol_error(exc):
                 raise SymbolNotFoundError(normalized_symbol) from exc
             raise MarketDataUnavailableError(
@@ -549,6 +553,10 @@ class YahooService:
             print("KEYS:", list(info.keys())[:30])
             print("=" * 80)
         except Exception as exc:
+            # Preserve EgressLimitError distinctly (do not mask as MarketDataUnavailableError)
+            if type(exc).__name__ == "EgressLimitError":
+                raise
+
             if self._looks_like_missing_symbol_error(exc):
                 raise SymbolNotFoundError(symbol) from exc
 
