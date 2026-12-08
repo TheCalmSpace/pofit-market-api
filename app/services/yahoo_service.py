@@ -674,6 +674,10 @@ class YahooService:
             "nodename nor servname",
             "connection reset",
             "connect failed",
+            "server disconnected",
+            "remote protocol",
+            "protocol error",
+            "disconnected",
         )
         return any(marker in message for marker in markers)
 
