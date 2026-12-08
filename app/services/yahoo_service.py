@@ -36,8 +36,8 @@ class MarketDataUnavailableError(MarketDataError):
 
 
 class YahooService:
-    _MAX_TRANSIENT_RETRIES = 2
-    _RETRY_DELAY_SECONDS = 0.1
+    _MAX_TRANSIENT_RETRIES = 4
+    _RETRY_DELAY_SECONDS = 1.0
     _VALID_PERIODS = {
         "1d",
         "5d",
