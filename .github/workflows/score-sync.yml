@@ -32,7 +32,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run score sync
+      - name: Run score refresh worker
         working-directory: ./
         run: |
-          python -c "from app.services.score_sync_service import ScoreSyncService; report = ScoreSyncService().run(); print(report); raise SystemExit(0 if report.final_status == 'SUCCESS' else 1)"
+          python run_score_refresh.py
