@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from app.dependencies import require_authenticated_user
+from app.dependencies import get_optional_authenticated_user
 from app.models import ErrorResponse, FinancialHistoryResponse
 from app.repositories.stock_data_repository import StockDataRepository
 from app.repositories.stock_repository import StockRepository
@@ -12,7 +12,6 @@ from app.utils.symbol import resolve_yahoo_symbol
 router = APIRouter(
     prefix="/financial-history",
     tags=["Financial History"],
-    dependencies=[Depends(require_authenticated_user)],
 )
 yahoo_service = create_yahoo_service()
 stock_repo = StockRepository()

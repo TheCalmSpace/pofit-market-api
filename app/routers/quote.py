@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from app.dependencies import require_authenticated_user
+from app.dependencies import get_optional_authenticated_user
 from app.models import ErrorResponse, QuoteResponse
 from app.repositories.stock_data_repository import StockDataRepository
 from app.services.market_data_service import MarketDataService
@@ -12,7 +12,6 @@ from app.services.yahoo_service import (
 router = APIRouter(
     prefix="/quote",
     tags=["Quote"],
-    dependencies=[Depends(require_authenticated_user)],
 )
 
 market_service = MarketDataService()

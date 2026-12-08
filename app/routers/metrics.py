@@ -7,7 +7,7 @@ from app.models.metrics import (
     QualityMetrics,
     ValuationMetrics,
 )
-from app.dependencies import require_authenticated_user
+from app.dependencies import get_optional_authenticated_user
 from app.repositories.stock_repository import StockRepository
 from app.services.metrics_service import MetricsService
 from app.services.yahoo_service import (
@@ -17,7 +17,7 @@ from app.services.yahoo_service import (
 from app.services.yahoo_egress import create_yahoo_service
 from app.utils.symbol import resolve_yahoo_symbol
 
-router = APIRouter(dependencies=[Depends(require_authenticated_user)])
+router = APIRouter()
 
 yahoo = create_yahoo_service()
 stock_repo = StockRepository()

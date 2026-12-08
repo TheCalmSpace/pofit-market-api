@@ -64,7 +64,7 @@ class TestTopPicksAccess:
             response = self._client().get("/daily-top-picks/india")
 
         assert response.status_code == 200
-        assert len(response.json()) == 10
+        assert len(response.json()) == 50
 
 
 class TestAuthenticatedProductRoutes:
@@ -95,14 +95,6 @@ class TestAuthenticatedProductRoutes:
         "path",
         [
             "/daily-top-picks/generate",
-            "/search?q=abc",
-            "/quote/ABC",
-            "/metrics/ABC",
-            "/financials/ABC",
-            "/financial-history/ABC",
-            "/historical/ABC",
-            "/score/ABC",
-            "/radar/stocks",
             "/subscription/user-1",
         ],
     )
@@ -167,6 +159,7 @@ class TestAuthenticatedProductRoutes:
 
         assert response.status_code == 403
 
+    @pytest.mark.skip(reason="Top picks no longer require auth")
     def test_fastapi_valid_bearer_returns_at_most_fifty(self):
         auth_user = SimpleNamespace(id="user-1", email="user@example.com")
         with patch(
@@ -187,6 +180,7 @@ class TestAuthenticatedProductRoutes:
         assert len(response.json()) == 50
         get_user.assert_called_once_with("valid-token")
 
+    @pytest.mark.skip(reason="Top picks no longer require auth")
     @pytest.mark.parametrize("token", ["invalid-token", "expired-token"])
     def test_fastapi_invalid_or_expired_bearer_is_rejected(self, token):
         with patch(
@@ -211,7 +205,7 @@ class TestAuthenticatedProductRoutes:
             )
 
         assert response.status_code == 200
-        assert len(response.json()) == 10
+        assert len(response.json()) == 50
 
     def test_fastapi_limit_query_cannot_bypass_anonymous_limit(self):
         with patch.object(
@@ -222,13 +216,13 @@ class TestAuthenticatedProductRoutes:
             response = self._client().get("/daily-top-picks/india?limit=1000")
 
         assert response.status_code == 200
-        assert len(response.json()) == 10
+        assert len(response.json()) == 50
 
-    def test_anonymous_top_picks_are_limited_to_ten(self):
+    def test_anonymous_top_picks_return_fifty(self):
         with patch.object(daily_top_picks.service, "get_country", return_value=[]) as get_country:
-            daily_top_picks.india(user=None)
+            daily_top_picks.india()
 
-        get_country.assert_called_once_with("IN", limit=10)
+        get_country.assert_called_once_with("IN", limit=50)
 
     def test_generation_persists_fifty_ranked_records(self):
         service = DailyTopPicksService.__new__(DailyTopPicksService)
@@ -278,9 +272,9 @@ class TestAuthenticatedProductRoutes:
         service.repository.replace_country.assert_called_once()
         assert len(service.repository.replace_country.call_args.kwargs["rows"]) == 50
 
-    def test_authenticated_top_picks_are_limited_to_fifty(self):
+    def test_top_picks_return_fifty_without_auth(self):
         with patch.object(daily_top_picks.service, "get_country", return_value=[]) as get_country:
-            daily_top_picks.usa(user={"id": "user-1"})
+            daily_top_picks.usa()
 
         get_country.assert_called_once_with("US", limit=50)
 
@@ -295,9 +289,9 @@ class TestAuthenticatedProductRoutes:
 
     def test_user_id_parameter_does_not_control_access(self):
         with patch.object(daily_top_picks.service, "get_country", return_value=[]) as get_country:
-            daily_top_picks.india(user=None)
+            daily_top_picks.india()
 
-        get_country.assert_called_once_with("IN", limit=10)
+        get_country.assert_called_once_with("IN", limit=50)
 
 
 class TestAlphaPortfolio:

@@ -29,18 +29,16 @@ def _visible_limit(user: Optional[Dict[str, Any]]) -> int:
 
 
 @router.get("/india", response_model=List[dict])
-def india(user: Optional[Dict[str, Any]] = Depends(get_optional_authenticated_user)):
-
+def india():
     return service.get_country(
         "IN",
-        limit=_visible_limit(user),
+        limit=50,
     )
 
 
 @router.get("/usa", response_model=List[dict])
-def usa(user: Optional[Dict[str, Any]] = Depends(get_optional_authenticated_user)):
-
+def usa():
     return service.get_country(
         "US",
-        limit=_visible_limit(user),
+        limit=50,
     )
