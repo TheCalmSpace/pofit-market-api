@@ -242,6 +242,10 @@ class PerformanceService:
 				else:
 					benchmark_nav = prev_bench_nav * (1 + benchmark_daily_return)
 
+		portfolio_return = (portfolio_nav / 100.0) - 1.0
+		benchmark_return = (benchmark_nav / 100.0) - 1.0
+		alpha = portfolio_return - benchmark_return
+
 		payload = {
 			"market": market,
 			"date": snapshot_date,
@@ -249,6 +253,7 @@ class PerformanceService:
 			"period": "INCEPTION",
 			"portfolio_nav": portfolio_nav,
 			"benchmark_nav": benchmark_nav,
+			"alpha": alpha,
 			"holdings_count": len(rows),
 		}
 

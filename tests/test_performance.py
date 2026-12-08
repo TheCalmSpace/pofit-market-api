@@ -132,6 +132,7 @@ class TestSnapshotPayload:
 			"period",
 			"portfolio_nav",
 			"benchmark_nav",
+			"alpha",
 			"holdings_count",
 		}
 
