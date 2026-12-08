@@ -20,9 +20,10 @@ DAILY_BUDGET_DB = (
 # NOTE: The ledger lives in the host's temporary directory. The limit applies
 # only to traffic coordinated through that ledger on that host. It does NOT
 # guarantee a global 100 MB ceiling across independent hosts or replicas.
-PROJECT_DAILY_EGRESS_BYTES = 80_000_000
+PROJECT_DAILY_EGRESS_BYTES = int(os.getenv("POFIT_DAILY_EGRESS_BYTES", "80000000"))
 PROJECT_ABSOLUTE_EGRESS_CEILING = 100_000_000
-PROJECT_DAILY_REQUESTS = 200
+import os
+PROJECT_DAILY_REQUESTS = int(os.getenv("POFIT_DAILY_REQUEST_LIMIT", "200"))
 
 # Per-run caps for the shared sessions (conservative to leave room for concurrent users).
 SHARED_MAX_RESPONSE_BYTES = 5_000_000
