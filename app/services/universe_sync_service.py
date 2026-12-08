@@ -50,9 +50,10 @@ class SyncReport:
 
 
 class UniverseSyncService:
-    def __init__(self, nse_client: Optional[NSEClient] = None, dry_run: bool = False) -> None:
+    def __init__(self, nse_client: Optional[NSEClient] = None, dry_run: bool = False, skip_meta: bool = False) -> None:
         self.nse = nse_client or NSEClient()
         self.dry_run = dry_run
+        self.skip_meta = skip_meta
         self.report = SyncReport()
 
     def _fetch_existing_universe(self) -> Dict[str, Dict[str, Any]]:
@@ -248,7 +249,7 @@ class UniverseSyncService:
             # symbol the bulk file does list is resolved without any
             # per-symbol request. In practice that is a few hundred requests a
             # night rather than the whole universe.
-            if bulk_isin:
+            if self.skip_meta or bulk_isin:
                 meta = {"symbol": symbol, "skipped": True}
             else:
                 meta_calls += 1

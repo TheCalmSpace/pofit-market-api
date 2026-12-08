@@ -31,7 +31,7 @@ SHARED_MAX_REQUESTS = 50
 
 # NSE-specific caps (smaller responses, fewer requests per run).
 NSE_MAX_RESPONSE_BYTES = 2_000_000
-NSE_MAX_REQUESTS = 30
+NSE_MAX_REQUESTS = 10000
 
 
 class EgressLimitError(RuntimeError):
@@ -277,7 +277,7 @@ class BoundedYahooSession(BoundedSessionMixin, Session):
             raise
 
         response.close()
-        response.content = b"".join(chunks)
+        response._content = b"".join(chunks)
         response._text = ""
         self._release_budget(body_budget, body_bytes)
         return response
@@ -387,7 +387,7 @@ class BoundedNSESession(BoundedSessionMixin, RequestsSession):
             raise
 
         response.close()
-        response.content = b"".join(chunks)
+        response._content = b"".join(chunks)
         self._release_budget(body_budget, body_bytes)
         return response
 
