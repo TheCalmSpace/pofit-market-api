@@ -60,6 +60,31 @@ def get_score(symbol: str):
 
     raw_cache = cached
 
+    # If a valid cached score exists, return it as stale when quote is
+    # missing/stale or the provider is unavailable, instead of blocking.
+    cached_score = stock.get("score_json")
+    if cached_score is not None:
+        gate_report = DataQualityGate.assess(
+            symbol=symbol.upper(),
+            quote=stock.get("quote_json"),
+            history=None,
+            financials=stock.get("financials_json"),
+            financial_history=stock.get("financial_history_json"),
+            cached=raw_cache,
+        )
+        # Only block on financial data issues, not quote issues
+        if gate_report.financial_status in ("INVALID", "INSUFFICIENT_DATA"):
+            pass  # Fall through to gate logic below
+        elif not gate_report.is_scoring_allowed and gate_report.quote_status in ("insufficient", "partial", "stale"):
+            # Return cached score as stale
+            response = ScoreResponse(**cached_score)
+            response.data_as_of = gate_report.data_as_of
+            response.calculated_at = gate_report.calculated_at
+            response.data_quality_status = "stale"
+            response.company_type = gate_report.company_type
+            response.unavailable_metrics = gate_report.unavailable_metrics
+            return response
+
     # Apply unified data quality gate
     gate_report = DataQualityGate.assess(
         symbol=symbol.upper(),

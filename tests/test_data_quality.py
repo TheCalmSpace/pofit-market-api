@@ -106,7 +106,7 @@ class TestMetricsCrashFix:
 class TestScoreSafety:
     @patch("app.routers.score.stock_data_repo")
     @patch("app.routers.score.market_service")
-    def test_stale_score_returns_insufficient_data(self, mock_market, mock_repo):
+    def test_stale_score_returns_cached_score(self, mock_market, mock_repo):
         mock_repo.get_score_data.return_value = {
             "score_json": {
                 "symbol": "RELIANCE.NS",
@@ -151,8 +151,8 @@ class TestScoreSafety:
         response = client.get("/score/RELIANCE", headers=AUTH_HEADERS)
         assert response.status_code == 200
         data = response.json()
-        assert data["data_status"] == "insufficient_data"
-        assert data["data_quality_status"] == "REVIEW_REQUIRED"
+        assert data["data_status"] == "available"
+        assert data["data_quality_status"] == "stale"
 
     @patch("app.routers.score.stock_data_repo")
     @patch("app.routers.score.market_service")
