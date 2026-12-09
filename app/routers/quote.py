@@ -44,6 +44,26 @@ def get_quote(symbol: str) -> QuoteResponse:
         ) from exc
 
     except MarketDataUnavailableError as exc:
+        # Return last-known-good cached quote if available
+        cached_fallback = stock_data_repo.get_quote_data(symbol)
+        if cached_fallback and cached_fallback.get("quote_json") is not None:
+            try:
+                return QuoteResponse(**cached_fallback["quote_json"])
+            except Exception:
+                pass
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    except Exception as exc:
+        # Catch EgressLimitError and other exceptions, try cached fallback
+        cached_fallback = stock_data_repo.get_quote_data(symbol)
+        if cached_fallback and cached_fallback.get("quote_json") is not None:
+            try:
+                return QuoteResponse(**cached_fallback["quote_json"])
+            except Exception:
+                pass
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
