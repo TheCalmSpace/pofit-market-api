@@ -33,29 +33,38 @@ def fetch_eligible_stocks(market=None):
     return all_stocks
 
 
-def get_price_timestamp(symbol):
-    """Get the latest price timestamp for a symbol."""
-    r = supabase.table("stock_data").select("quote_json, updated_at").eq("symbol", symbol).limit(1).execute()
-    if not r.data:
-        return None
-    row = r.data[0]
-    quote = row.get("quote_json") or {}
-    # Try to get actual price timestamp from quote
-    ts = quote.get("timestamp") or quote.get("regularMarketTime") or row.get("updated_at")
-    if ts:
-        try:
-            return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-        except (ValueError, TypeError):
-            return None
-    return None
+def fetch_price_metadata():
+    """Bulk-fetch all price freshness metadata in paginated queries."""
+    metadata = {}
+    offset = 0
+    page_size = 1000
+    while True:
+        r = supabase.table("stock_data").select("symbol, quote_json, updated_at").range(offset, offset + page_size - 1).execute()
+        if not r.data:
+            break
+        for row in r.data:
+            sym = row["symbol"]
+            quote = row.get("quote_json") or {}
+            ts = quote.get("timestamp") or quote.get("regularMarketTime") or row.get("updated_at")
+            parsed = None
+            if ts:
+                try:
+                    parsed = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                except (ValueError, TypeError):
+                    parsed = None
+            metadata[sym] = parsed
+        if len(r.data) < page_size:
+            break
+        offset += page_size
+    return metadata
 
 
-def prioritize_stocks(stocks):
+def prioritize_stocks(stocks, metadata):
     """Sort: missing prices first, then oldest timestamps."""
     def sort_key(s):
-        ts = get_price_timestamp(s["symbol"])
+        ts = metadata.get(s["symbol"])
         if ts is None:
-            return (0, datetime.min)  # missing first
+            return (0, datetime.min)
         return (1, ts)
     return sorted(stocks, key=sort_key)
 
@@ -72,17 +81,19 @@ def main():
 
     if args.symbol:
         stocks = [{"symbol": args.symbol.upper(), "exchange": None, "country": None}]
+        metadata = {}
     else:
         stocks = fetch_eligible_stocks(args.market)
+        metadata = fetch_price_metadata()
 
-    stocks = prioritize_stocks(stocks)
+    stocks = prioritize_stocks(stocks, metadata)
     stocks = stocks[:args.limit]
 
     print(f"Eligible: {len(stocks)} (limit={args.limit})")
 
     if args.dry_run:
         for s in stocks:
-            ts = get_price_timestamp(s["symbol"])
+            ts = metadata.get(s["symbol"])
             print(f"  {s['symbol']}: last_price={ts}")
         print("Dry run complete. No changes made.")
         return
@@ -95,9 +106,17 @@ def main():
     for s in stocks:
         sym = s["symbol"]
         try:
-            before_ts = get_price_timestamp(sym)
+            before_ts = metadata.get(sym)
             result = service.refresh_quote(sym, stock=s if s.get("exchange") else None)
-            after_ts = get_price_timestamp(sym)
+            # Update metadata with new timestamp
+            quote = result.get("quote_json") or {} if isinstance(result, dict) else {}
+            ts = quote.get("timestamp") or quote.get("regularMarketTime") or result.get("updated_at") if isinstance(result, dict) else None
+            after_ts = None
+            if ts:
+                try:
+                    after_ts = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                except (ValueError, TypeError):
+                    after_ts = None
             if after_ts and before_ts and after_ts > before_ts:
                 updated += 1
                 print(f"  {sym}: UPDATED")
