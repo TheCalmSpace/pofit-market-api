@@ -22,7 +22,18 @@ class HistoricalPriceService:
                 .execute()
             )
             if r.data:
-                return r.data
+                return [
+                    {
+                        "date": row.get("trade_date"),
+                        "open": row.get("open"),
+                        "high": row.get("high"),
+                        "low": row.get("low"),
+                        "close": row.get("close"),
+                        "adj_close": row.get("adj_close"),
+                        "volume": row.get("volume"),
+                    }
+                    for row in r.data
+                ]
         except Exception as e:
             logger.warning("Failed to read historical prices for %s: %s", symbol, e)
         return None

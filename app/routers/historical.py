@@ -11,6 +11,7 @@ from app.services import (
 )
 from app.services.market_data_service import MarketDataService
 from app.services.yahoo_egress import create_yahoo_service
+from app.services.historical_price_service import HistoricalPriceService
 from app.utils.symbol import resolve_yahoo_symbol
 
 router = APIRouter(
@@ -21,6 +22,7 @@ yahoo_service = create_yahoo_service()
 stock_repo = StockRepository()
 stock_data_repo = StockDataRepository()
 market_service = MarketDataService()
+historical_price_service = HistoricalPriceService()
 
 
 @router.get(
@@ -38,13 +40,15 @@ def get_historical_prices(
     interval: str = Query("1d", min_length=2),
 ) -> HistoricalResponse:
     try:
-        # Try cache first - check if we have historical data in stock_data
-        cached = stock_data_repo.get(symbol.upper())
-        # Note: historical prices might be stored differently, try to refresh via market service
-        try:
-            stock = market_service.get_stock(symbol.upper())
-        except Exception:
-            stock = cached
+        # Try cache first
+        cached_prices = historical_price_service.get_cached_prices(symbol)
+        if cached_prices:
+            return HistoricalResponse(
+                symbol=symbol.upper(),
+                period=period,
+                interval=interval,
+                prices=cached_prices,
+            )
 
         # Fallback to direct Yahoo call
         resolved = _resolve_symbol(symbol)
@@ -54,6 +58,12 @@ def get_historical_prices(
                 period=period,
                 interval=interval,
             )
+            # Store in cache for future requests
+            try:
+                if hasattr(result, "prices") and result.prices:
+                    historical_price_service.store_prices(symbol, result.prices)
+            except Exception:
+                pass
             return result
         except InvalidMarketDataRequestError as exc:
             raise HTTPException(
@@ -66,10 +76,6 @@ def get_historical_prices(
                 detail=str(exc),
             ) from exc
         except MarketDataUnavailableError as exc:
-            # Try to serve from cache if available
-            if cached:
-                # Return a basic response structure if possible
-                pass
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=str(exc),
