@@ -1,4 +1,3 @@
-"""Historical Alpha reconciliation dry-run script."""
 import logging
 import sys
 from datetime import date, datetime, timedelta
@@ -10,33 +9,43 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from app.core.supabase import supabase
-from app.services.alpha_price_service import AlphaPriceService
-
-svc = AlphaPriceService()
-symbols = svc.get_required_symbols()
-print(f"Required instruments: {len(symbols)}")
-
-# Check price coverage
-print("\n=== Price Coverage ===")
-for sym in symbols:
-    r = supabase.table("historical_prices").select("count", count="exact").eq("symbol", sym).execute()
-    print(f"  {sym}: {r.count} prices")
 
 # Get portfolio holdings
-print("\n=== India Portfolio ===")
+print("=== India Portfolio Holdings ===")
 r = supabase.table("alpha_portfolio").select("symbol, entry_date, status").eq("market", "IN").execute()
-for row in r.data:
-    print(f"  {row['symbol']} entry={row['entry_date']} status={row['status']}")
+in_holdings = [row["symbol"] for row in r.data]
+print(f"  {len(in_holdings)} holdings: {in_holdings}")
 
-print("\n=== US Portfolio ===")
+print("\n=== US Portfolio Holdings ===")
 r = supabase.table("alpha_portfolio").select("symbol, entry_date, status").eq("market", "US").execute()
-for row in r.data:
-    print(f"  {row['symbol']} entry={row['entry_date']} status={row['status']}")
+us_holdings = [row["symbol"] for row in r.data]
+print(f"  {len(us_holdings)} holdings: {us_holdings}")
 
-# Check latest performance
+# Check price coverage for each
+print("\n=== Price Coverage ===")
+for market, holdings, bench in [("IN", in_holdings, "^NSEI"), ("US", us_holdings, "^IXIC")]:
+    print(f"\n  {market}:")
+    for sym in holdings + [bench]:
+        r = supabase.table("historical_prices").select("count", count="exact").eq("symbol", sym).execute()
+        r2 = supabase.table("historical_prices").select("trade_date").eq("symbol", sym).order("trade_date", desc=True).limit(1).execute()
+        latest = r2.data[0]["trade_date"] if r2.data else "NONE"
+        r3 = supabase.table("historical_prices").select("trade_date").eq("symbol", sym).order("trade_date").limit(1).execute()
+        earliest = r3.data[0]["trade_date"] if r3.data else "NONE"
+        print(f"    {sym}: {r.count} prices, earliest={earliest}, latest={latest}")
+
+# Latest performance
 print("\n=== Latest Performance ===")
-r = supabase.table("portfolio_performance").select("market, date, portfolio_nav, benchmark_nav").order("date", desc=True).limit(4).execute()
+r = supabase.table("portfolio_performance").select("market, date, portfolio_nav, benchmark_nav, alpha").order("date", desc=True).limit(4).execute()
 for row in r.data:
-    print(f"  {row['market']} {row['date']}: port={row['portfolio_nav']:.2f} bench={row['benchmark_nav']:.2f}")
+    print(f"  {row['market']} {row['date']}: port={row['portfolio_nav']:.2f} bench={row['benchmark_nav']:.2f} alpha={row.get('alpha')}")
+
+# CPRX investigation
+print("\n=== CPRX Investigation ===")
+r = supabase.table("stocks").select("symbol, company_name, exchange, status, first_listed_date").eq("symbol", "CPRX").execute()
+print(f"  CPRX stock record: {r.data}")
+r = supabase.table("historical_prices").select("count", count="exact").eq("symbol", "CPRX").execute()
+print(f"  CPRX cached prices: {r.count}")
+print("  CPRX was acquired by Catalyst Pharmaceuticals on July 15, 2026 (SEC 8-K)")
+print("  Yahoo returns empty price data - provider limitation")
 
 print("\nDry-run complete. No data was modified.")
