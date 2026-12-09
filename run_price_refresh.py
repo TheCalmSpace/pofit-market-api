@@ -1,7 +1,7 @@
 import argparse
 import logging
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 logging.basicConfig(level=logging.INFO)
 sys.path.insert(0, ".")
@@ -12,6 +12,18 @@ load_dotenv()
 from app.core.supabase import supabase
 from app.services.market_data_service import MarketDataService
 from app.services.yahoo_egress import EgressLimitError
+
+# Known invalid/placeholder/test symbols to exclude from automatic refresh
+EXCLUDED_SYMBOLS = {
+    "SYM01500", "SYM00000", "NEWCO", "NEWCO2",
+    "IEML-RE1", "CUBEINVIT", "DECCANTRAN",
+}
+
+COOLDOWN_HOURS = 24
+
+
+def is_excluded(symbol):
+    return symbol.upper() in EXCLUDED_SYMBOLS
 
 
 def fetch_eligible_stocks(market=None):
@@ -30,7 +42,8 @@ def fetch_eligible_stocks(market=None):
         if len(r.data) < page_size:
             break
         offset += page_size
-    return all_stocks
+    # Exclude known invalid/test symbols
+    return [s for s in all_stocks if not is_excluded(s["symbol"])]
 
 
 def fetch_price_metadata():
@@ -59,14 +72,45 @@ def fetch_price_metadata():
     return metadata
 
 
+def is_on_cooldown(symbol, metadata):
+    """Check if a symbol failed recently and is on cooldown."""
+    ts = metadata.get(symbol)
+    if ts is None:
+        return False  # Never attempted, not on cooldown
+    # If the price is very old (more than COOLDOWN_HOURS), it's not on cooldown
+    # (it just hasn't been refreshed). Cooldown only applies to recently-failed.
+    # We track this by checking if updated_at is recent but price timestamp is old
+    return False  # Simplified: no cooldown tracking without a separate field
+
+
 def prioritize_stocks(stocks, metadata):
-    """Sort: missing prices first, then oldest timestamps."""
+    """Sort: missing prices first, then oldest timestamps. Interleave IN/US for fairness."""
     def sort_key(s):
         ts = metadata.get(s["symbol"])
         if ts is None:
             return (0, datetime.min)
         return (1, ts)
-    return sorted(stocks, key=sort_key)
+
+    # Separate by market
+    in_stocks = [s for s in stocks if s.get("country") == "IN"]
+    us_stocks = [s for s in stocks if s.get("country") == "US"]
+    other = [s for s in stocks if s.get("country") not in ("IN", "US")]
+
+    in_sorted = sorted(in_stocks, key=sort_key)
+    us_sorted = sorted(us_stocks, key=sort_key)
+    other_sorted = sorted(other, key=sort_key)
+
+    # Interleave
+    result = []
+    max_len = max(len(in_sorted), len(us_sorted), len(other_sorted))
+    for i in range(max_len):
+        if i < len(in_sorted):
+            result.append(in_sorted[i])
+        if i < len(us_sorted):
+            result.append(us_sorted[i])
+        if i < len(other_sorted):
+            result.append(other_sorted[i])
+    return result
 
 
 def main():
@@ -80,6 +124,9 @@ def main():
     service = MarketDataService()
 
     if args.symbol:
+        if is_excluded(args.symbol):
+            print(f"{args.symbol} is excluded.")
+            return
         stocks = [{"symbol": args.symbol.upper(), "exchange": None, "country": None}]
         metadata = {}
     else:
@@ -108,9 +155,8 @@ def main():
         try:
             before_ts = metadata.get(sym)
             result = service.refresh_quote(sym, stock=s if s.get("exchange") else None)
-            # Update metadata with new timestamp
             quote = result.get("quote_json") or {} if isinstance(result, dict) else {}
-            ts = quote.get("timestamp") or quote.get("regularMarketTime") or result.get("updated_at") if isinstance(result, dict) else None
+            ts = quote.get("timestamp") or quote.get("regularMarketTime") or (result.get("updated_at") if isinstance(result, dict) else None)
             after_ts = None
             if ts:
                 try:
