@@ -23,7 +23,7 @@ DAILY_BUDGET_DB = (
 # guarantee a global 100 MB ceiling across independent hosts or replicas.
 PROJECT_DAILY_EGRESS_BYTES = int(os.getenv("POFIT_DAILY_EGRESS_BYTES", "80000000"))
 PROJECT_ABSOLUTE_EGRESS_CEILING = 100_000_000
-PROJECT_DAILY_REQUESTS = int(os.getenv("POFIT_DAILY_REQUEST_LIMIT", "1000"))
+PROJECT_DAILY_REQUESTS = int(os.getenv("POFIT_DAILY_REQUEST_LIMIT", "3000"))
 
 # Per-run caps for the shared sessions (conservative to leave room for concurrent users).
 SHARED_MAX_RESPONSE_BYTES = 5_000_000
@@ -103,10 +103,15 @@ class EgressBudget:
                     run_requests_remaining,
                     remaining_requests,
                 )
-                if req_budget <= 0 or body_budget <= 0:
+                if req_budget <= 0:
                     connection.rollback()
                     raise EgressLimitError(
-                        "Daily egress budget exhausted; refusing request before network access."
+                        "Daily request budget exhausted; refusing request before network access."
+                    )
+                if body_budget <= 0:
+                    connection.rollback()
+                    raise EgressLimitError(
+                        "Daily byte budget exhausted; refusing request before network access."
                     )
                 connection.execute(
                     "INSERT INTO egress_daily "
@@ -274,6 +279,7 @@ class BoundedYahooSession(BoundedSessionMixin, Session):
                     )
         except Exception:
             response.close()
+            self._release_budget(body_budget, body_bytes)
             raise
 
         response.close()
@@ -388,6 +394,7 @@ class BoundedNSESession(BoundedSessionMixin, RequestsSession):
                     )
         except Exception:
             response.close()
+            self._release_budget(body_budget, body_bytes)
             raise
 
         response.close()
