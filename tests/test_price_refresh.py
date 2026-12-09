@@ -35,3 +35,26 @@ class TestLightweightRefresh:
         result = service.refresh_quote("RELIANCE")
         assert result is not None
         assert mock_ticker_cls.called
+
+    @patch("yfinance.Ticker")
+    def test_market_timestamp_persisted(self, mock_ticker_cls):
+        """refresh_quote should persist actual provider market timestamp, not server time."""
+        mock_ticker = MagicMock()
+        mock_ticker.fast_info.last_price = 2500.0
+        mock_ticker.fast_info.previous_close = 2480.0
+        mock_ticker.fast_info.regular_market_time = "2026-12-08T15:30:00+05:30"
+        mock_ticker_cls.return_value = mock_ticker
+
+        from app.services.market_data_service import MarketDataService
+        service = MarketDataService()
+        service.stock_repo = MagicMock()
+        service.stock_repo.get_by_symbol.return_value = {"exchange": "NSE"}
+        service.stock_data_repo = MagicMock()
+        service._stored_payload = MagicMock(return_value={"score_json": {"overall_score": 50}})
+
+        result = service.refresh_quote("RELIANCE")
+        assert result is not None
+        call_args = service.stock_data_repo.save.call_args
+        assert call_args is not None
+        payload = call_args[0][1]
+        assert payload["quote_json"]["market_timestamp"] == "2026-12-08T15:30:00+05:30"

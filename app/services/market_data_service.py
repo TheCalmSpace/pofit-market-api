@@ -116,20 +116,30 @@ class MarketDataService:
 
         current_price = getattr(fast_info, "last_price", None) or getattr(fast_info, "lastPrice", None)
         previous_close = getattr(fast_info, "previous_close", None) or getattr(fast_info, "previousClose", None)
+        market_timestamp = (
+            getattr(fast_info, "regular_market_time", None)
+            or getattr(fast_info, "regularMarketTime", None)
+            or getattr(fast_info, "last_trade_time", None)
+            or getattr(fast_info, "lastTradeTime", None)
+        )
 
         if current_price is None:
             raise SymbolNotFoundError(symbol)
 
         # Build minimal quote
-        from app.utils.model_utils import to_dict
         quote_data = {
             "symbol": symbol,
             "current_price": current_price,
             "previous_close": previous_close,
+            "market_timestamp": str(market_timestamp) if market_timestamp else None,
         }
 
         # Preserve whatever the previous full refresh stored
         stored = self._stored_payload(symbol)
+        stored_price = stored.get("quote_json", {}).get("current_price") if stored else None
+
+        print(f"REFRESH {symbol}: stored_price={stored_price}, retrieved_price={current_price}, market_timestamp={market_timestamp}")
+
         payload = {
             **stored,
             "quote_json": quote_data,
