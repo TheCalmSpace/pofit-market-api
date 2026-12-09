@@ -109,19 +109,32 @@ class MarketDataService:
         exchange = (stock.get("exchange") or "").upper()
         yahoo_symbol = self._yahoo_symbol_for(symbol, exchange)
 
-        quote = self.yahoo.get_quote(yahoo_symbol)
+        # Lightweight: use fast_info only, no ticker.info call
+        import yfinance as yf
+        ticker = yf.Ticker(yahoo_symbol, session=self.yahoo._session)
+        fast_info = ticker.fast_info
 
-        # Preserve whatever the previous full refresh stored. Only the quote and
-        # the freshness marker change; every derived value keeps the value the
-        # last full refresh computed for it.
+        current_price = getattr(fast_info, "last_price", None) or getattr(fast_info, "lastPrice", None)
+        previous_close = getattr(fast_info, "previous_close", None) or getattr(fast_info, "previousClose", None)
+
+        if current_price is None:
+            raise SymbolNotFoundError(symbol)
+
+        # Build minimal quote
+        from app.utils.model_utils import to_dict
+        quote_data = {
+            "symbol": symbol,
+            "current_price": current_price,
+            "previous_close": previous_close,
+        }
+
+        # Preserve whatever the previous full refresh stored
         stored = self._stored_payload(symbol)
         payload = {
             **stored,
-            "quote_json": to_dict(quote),
+            "quote_json": quote_data,
             "updated_at": datetime.utcnow().isoformat(),
         }
-        # Do NOT update score_calculated_at - quote refresh must not make
-        # an old score appear newly calculated.
         if "score_calculated_at" in stored:
             payload["score_calculated_at"] = stored["score_calculated_at"]
 
