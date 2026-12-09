@@ -9,6 +9,7 @@ from app.models.metrics import (
 )
 from app.dependencies import get_optional_authenticated_user
 from app.repositories.stock_repository import StockRepository
+from app.repositories.stock_data_repository import StockDataRepository
 from app.services.metrics_service import MetricsService
 from app.services.yahoo_service import (
     MarketDataUnavailableError,
@@ -21,10 +22,22 @@ router = APIRouter()
 
 yahoo = create_yahoo_service()
 stock_repo = StockRepository()
+stock_data_repo = StockDataRepository()
 
 
 @router.get("/metrics/{symbol}")
 async def get_metrics(symbol: str):
+    # Try cache first
+    try:
+        cached = stock_data_repo.get(symbol.upper())
+        if cached and cached.get("metrics_json") is not None:
+            try:
+                return MetricsResponse(**cached["metrics_json"])
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     resolved_symbol = _resolve_symbol(symbol)
 
     try:
@@ -40,6 +53,16 @@ async def get_metrics(symbol: str):
             valuation=ValuationMetrics(),
         )
     except MarketDataUnavailableError as exc:
+        # Try cached fallback
+        try:
+            cached_fb = stock_data_repo.get(symbol.upper())
+            if cached_fb and cached_fb.get("metrics_json") is not None:
+                try:
+                    return MetricsResponse(**cached_fb["metrics_json"])
+                except Exception:
+                    pass
+        except Exception:
+            pass
         return MetricsResponse(
             symbol=symbol.upper(),
             data_status="insufficient_data",

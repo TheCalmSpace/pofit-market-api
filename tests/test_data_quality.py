@@ -79,18 +79,21 @@ class TestDataQualityAssessor:
 
 
 class TestMetricsCrashFix:
+    @patch("app.routers.metrics.stock_data_repo")
     @patch("app.routers.metrics.yahoo")
-    def test_metrics_handles_symbol_not_found(self, mock_yahoo):
+    def test_metrics_handles_symbol_not_found(self, mock_yahoo, mock_data_repo):
         from app.services.yahoo_service import SymbolNotFoundError
         mock_yahoo.get_financials.side_effect = SymbolNotFoundError("RELIANCE")
+        mock_data_repo.get.return_value = None
 
         response = client.get("/metrics/RELIANCE", headers=AUTH_HEADERS)
         assert response.status_code == 200
         data = response.json()
         assert data["data_status"] == "insufficient_data"
 
+    @patch("app.routers.metrics.stock_data_repo")
     @patch("app.routers.metrics.yahoo")
-    def test_metrics_handles_missing_financials(self, mock_yahoo):
+    def test_metrics_handles_missing_financials(self, mock_yahoo, mock_data_repo):
         mock_yahoo.get_financials.return_value = MagicMock(data_status="unavailable")
         mock_yahoo.get_financial_history.return_value = MagicMock(data_status="unavailable")
 
