@@ -216,13 +216,9 @@ def automation_status():
 
 def refresh_alpha_prices(market: str):
 	try:
-		service = AlphaPriceService()
-		report = service.refresh_recent_market(market)
+		report, recovery = AlphaPriceService().refresh_market_prices(market)
 		logger.info("Alpha close prices %s: %s", market, report)
-		if not report["budget_paused"]:
-			# The same scheduled jobs resume historical coverage in bounded
-			# batches after current closing prices; no competing scheduler.
-			recovery = service.refresh_historical_market(market)
+		if recovery is not None:
 			logger.info("Alpha historical coverage %s: %s", market, recovery)
 	except Exception:
 		logger.exception("Alpha close-price refresh failed for %s", market)
