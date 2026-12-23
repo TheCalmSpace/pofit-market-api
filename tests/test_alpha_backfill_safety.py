@@ -95,6 +95,33 @@ def isolated_yahoo_daily_budget(tmp_path, monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def validated_backfill_clock(monkeypatch):
+    """Keep reconstruction scenarios inside the original approved run window."""
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 10, 12, 12, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(alpha_backfill_module, "datetime", FrozenDateTime)
+
+
+def test_expired_window_refuses_dry_run_and_write_before_reads(monkeypatch):
+    class ExpiredDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 10, 14, 12, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(alpha_backfill_module, "datetime", ExpiredDateTime)
+    service, yahoo, history_repo, performance_repo = _service([])
+    for mode in ("dry-run", "write"):
+        with pytest.raises(ValueError, match="no longer covers"):
+            service.run("IN", mode=mode, end_date=date(2026, 10, 12))
+    history_repo.get_events_up_to.assert_not_called()
+    yahoo.get_historical_prices.assert_not_called()
+    performance_repo.get_rows_for_date.assert_not_called()
+
+
 def test_add_remove_and_reentry_take_effect_on_required_sessions():
     service = AlphaBackfillService.__new__(AlphaBackfillService)
     events = [
