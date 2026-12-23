@@ -9,7 +9,9 @@ from app.core.supabase import supabase
 from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
 from app.utils.postgrest import batched
 from app.services.market_data_service import MarketDataService
-from app.services.yahoo_egress import EgressLimitError
+from app.services.yahoo_egress import EgressLimitError, RunEgressLimitError
+from app.services.valuation_benchmark_service import valuation_peer_snapshot
+from app.services.automation_mode import oracle_score_worker_is_active
 from app.services.yahoo_service import SymbolNotFoundError
 from uuid import uuid4
 
@@ -185,12 +187,14 @@ class ScoreRefreshWorker:
         except Exception as e:
             logger.warning("Failed to update queue for %s: %s", symbol, e)
 
+    @bounded_yahoo_run
     def run_batch(self) -> Dict[str, Any]:
         symbols = self.get_pending_symbols(BATCH_SIZE)
         if not symbols:
             return {"processed": 0, "success": 0, "failed": 0, "message": "No pending stocks"}
         success = failed = processed = 0
         budget_exhausted = False
+        run_limit_reached = False
         errors = []
         for symbol in symbols:
             if not self._claim_job(symbol):
@@ -207,6 +211,16 @@ class ScoreRefreshWorker:
                     failed += 1
                     self._complete_job(symbol, False, "No new score produced", timedelta(days=1))
                     errors.append(f"{symbol}: no new score produced")
+            except RunEgressLimitError as exc:
+                processed -= 1
+                run_limit_reached = True
+                # A subsequent bounded batch can try this stock with a new
+                # operation allowance. If even its first stock cannot fit,
+                # defer it instead of repeatedly retrying the same work.
+                delay = timedelta(0) if processed else timedelta(hours=1)
+                self._complete_job(symbol, False, str(exc), delay, deferred=True)
+                logger.info("Score batch reached its operation limit: %s", exc)
+                break
             except EgressLimitError as exc:
                 processed -= 1
                 budget_exhausted = True
@@ -227,25 +241,39 @@ class ScoreRefreshWorker:
             "success": success,
             "failed": failed,
             "budget_exhausted": budget_exhausted,
+            "run_limit_reached": run_limit_reached,
             "symbols": symbols,
             "errors": errors[:10],
             "queue_mode": self.use_queue,
         }
 
-    @bounded_yahoo_run
+    @valuation_peer_snapshot()
     def run_multiple_batches(self) -> Dict[str, Any]:
-        start_time = time.time()
+        if oracle_score_worker_is_active():
+            logger.info("Oracle score worker owns scheduled refresh; Actions fallback not needed")
+            return {"budget_exhausted": False, "batches": 0,
+                    "total_processed": 0, "total_success": 0, "total_failed": 0,
+                    "runtime_seconds": 0, "operation_pauses": 0, "owner": "oracle"}
+        # Each batch has its own conservative 50-request/5-MB operation
+        # allowance; all batches still share the persistent DAILY ledger.
+        # The batch and runtime ceilings bound the whole invocation.
+        start_time = time.monotonic()
         total_processed = 0
         total_success = 0
         total_failed = 0
         batches = 0
         budget_exhausted = False
+        operation_pauses = 0
         self.prepare_queue()
         self.recover_abandoned_locks()
-        while batches < MAX_BATCHES and (time.time() - start_time) < MAX_RUNTIME_SECONDS:
+        while batches < MAX_BATCHES and (time.monotonic() - start_time) < MAX_RUNTIME_SECONDS:
             batch = self.run_batch()
             budget_exhausted = batch.get("budget_exhausted", False)
+            run_limit_reached = batch.get("run_limit_reached", False)
+            operation_pauses += int(run_limit_reached)
             if batch["processed"] == 0:
+                # No forward progress: do not spin on an oversized stock.
+                budget_exhausted = budget_exhausted or run_limit_reached
                 break
             total_processed += batch["processed"]
             total_success += batch["success"]
@@ -253,6 +281,8 @@ class ScoreRefreshWorker:
             batches += 1
             if budget_exhausted:
                 break
+            if run_limit_reached and batch["success"] > 0:
+                continue
             if batch["failed"] == batch["processed"] and batch["processed"] > 0:
                 logger.warning("All stocks in batch failed, stopping")
                 break
@@ -262,5 +292,6 @@ class ScoreRefreshWorker:
             "total_processed": total_processed,
             "total_success": total_success,
             "total_failed": total_failed,
-            "runtime_seconds": round(time.time() - start_time, 1),
+            "runtime_seconds": round(time.monotonic() - start_time, 1),
+            "operation_pauses": operation_pauses,
         }
