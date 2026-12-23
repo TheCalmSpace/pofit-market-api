@@ -623,6 +623,8 @@ class YahooService:
                 lambda: getattr(ticker, attribute_name)
             )
         except Exception as exc:
+            if type(exc).__name__ == "EgressLimitError":
+                raise
             if raise_on_error:
                 statement_name = attribute_name.replace("_", " ")
                 if symbol is None:
@@ -690,7 +692,8 @@ class YahooService:
                 return operation()
             except Exception as exc:
                 if (
-                    attempt >= self._MAX_TRANSIENT_RETRIES
+                    type(exc).__name__ == "EgressLimitError"
+                    or attempt >= self._MAX_TRANSIENT_RETRIES
                     or not self._is_transient_provider_error(exc)
                 ):
                     raise
@@ -769,13 +772,17 @@ class YahooService:
 
         try:
             raw_fast_info = ticker.fast_info
-        except Exception:
+        except Exception as exc:
+            if type(exc).__name__ == "EgressLimitError":
+                raise
             return fast_info
 
         for key in keys:
             try:
                 fast_info[key] = raw_fast_info.get(key)
-            except Exception:
+            except Exception as exc:
+                if type(exc).__name__ == "EgressLimitError":
+                    raise
                 continue
 
         return fast_info
