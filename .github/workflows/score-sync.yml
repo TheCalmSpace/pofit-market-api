@@ -14,14 +14,14 @@ permissions:
 
 jobs:
   score-sync:
+    # Set repository variable only once the Oracle worker is confirmed running.
+    if: ${{ vars.POFIT_AUTOMATION_OWNER != 'oracle' }}
     runs-on: ubuntu-latest
     env:
       MAIN_SUPABASE_URL: ${{ secrets.MAIN_SUPABASE_URL }}
       MAIN_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.MAIN_SUPABASE_SERVICE_ROLE_KEY }}
       SUPABASE_URL: ${{ secrets.MAIN_SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.MAIN_SUPABASE_SERVICE_ROLE_KEY }}
-      PERSONAL_SUPABASE_URL: ${{ secrets.PERSONAL_SUPABASE_URL }}
-      PERSONAL_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.PERSONAL_SUPABASE_SERVICE_ROLE_KEY }}
     steps:
       - name: Checkout main repository
         uses: actions/checkout@v4

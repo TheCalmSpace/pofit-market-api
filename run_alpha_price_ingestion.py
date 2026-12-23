@@ -21,4 +21,4 @@ if __name__ == "__main__":
     print(f"Total: {report['total_instruments']}, Success: {report['success']}, Failed: {report['failed']}, Stored: {report['total_prices_stored']}")
     for r in report["results"]:
         print(f"  {r['symbol']}: {r['status']} ({r.get('stored', 0)} prices)")
-    sys.exit(0 if report["failed"] == 0 else 1)
+    sys.exit(0 if report["failed"] == 0 and not report["budget_paused"] and not report["not_attempted"] else 1)

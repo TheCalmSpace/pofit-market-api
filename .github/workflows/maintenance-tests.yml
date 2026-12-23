@@ -19,4 +19,4 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install -r requirements.txt apscheduler==3.11.0 pytest==8.3.5
-      - run: python -m pytest -q tests/test_maintenance_unit.py tests/test_price_refresh.py tests/test_stock_data_ingestion.py tests/test_data_quality.py tests/test_top_picks_batching.py tests/test_top_picks_egress.py tests/test_alpha_regression.py
+      - run: python -m pytest -q tests/test_maintenance_unit.py tests/test_price_refresh.py tests/test_stock_data_ingestion.py tests/test_data_quality.py tests/test_top_picks_batching.py tests/test_top_picks_egress.py tests/test_alpha_regression.py tests/test_coordinated_automation.py

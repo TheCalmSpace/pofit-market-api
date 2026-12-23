@@ -6,6 +6,9 @@ from zoneinfo import ZoneInfo
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from app.services.daily_top_picks_service import DailyTopPicksService
+from app.services.automation_mode import coordinated_automation
+from app.services.score_refresh_worker import ScoreRefreshWorker
+from app.services.alpha_price_service import AlphaPriceService
 from app.services.alpha_portfolio_service import AlphaPortfolioService
 from app.services.market_data_service import MarketDataService
 from app.services.performance_service import PerformanceService
@@ -77,19 +80,23 @@ def generate_india():
 	print("Generating India Top Picks...")
 	print("=" * 80)
 	service = DailyTopPicksService()
-	result = service.generate_country("IN")
+	result = (service.generate_country("IN", refresh_budget=0)
+		if coordinated_automation() else service.generate_country("IN"))
 	print(f"Generated {len(result)} India Top Picks")
 
 	alpha_service = AlphaPortfolioService()
 
 	try:
-		if result:
+		if result and (not coordinated_automation() or len(result) >= 15):
 			count = alpha_service.reconcile_market("IN")
 			print(f"Alpha portfolio updated; holdings={count} (IN)")
 		else:
 			logger.warning("No eligible picks for IN; keeping existing Alpha holdings")
 	except Exception:
 		logger.exception("Alpha portfolio update failed for IN")
+
+	if coordinated_automation():
+		return  # Separate verified close-price job; no legacy NAV writes.
 
 	_refresh_benchmark_quote("IN")
 
@@ -107,19 +114,23 @@ def generate_usa():
 	print("Generating USA Top Picks...")
 	print("=" * 80)
 	service = DailyTopPicksService()
-	result = service.generate_country("US")
+	result = (service.generate_country("US", refresh_budget=0)
+		if coordinated_automation() else service.generate_country("US"))
 	print(f"Generated {len(result)} USA Top Picks")
 
 	alpha_service = AlphaPortfolioService()
 
 	try:
-		if result:
+		if result and (not coordinated_automation() or len(result) >= 15):
 			count = alpha_service.reconcile_market("US")
 			print(f"Alpha portfolio updated; holdings={count} (US)")
 		else:
 			logger.warning("No eligible picks for US; keeping existing Alpha holdings")
 	except Exception:
 		logger.exception("Alpha portfolio update failed for US")
+
+	if coordinated_automation():
+		return  # Separate verified close-price job; no legacy NAV writes.
 
 	_refresh_benchmark_quote("US")
 
@@ -161,35 +172,68 @@ def sync_nse_universe():
 		logger.exception("NSE universe sync failed: %s", exc)
 
 
+def refresh_scores():
+	try:
+		report = ScoreRefreshWorker().run_multiple_batches()
+		logger.info("Score refresh: processed=%s success=%s failed=%s budget_paused=%s",
+			report["total_processed"], report["total_success"],
+			report["total_failed"], report["budget_exhausted"])
+	except Exception:
+		logger.exception("Score refresh failed")
+
+
+def refresh_alpha_prices(market: str):
+	try:
+		report = AlphaPriceService().refresh_recent_market(market)
+		logger.info("Alpha close prices %s: %s", market, report)
+	except Exception:
+		logger.exception("Alpha close-price refresh failed for %s", market)
+
+
 def start_scheduler():
 	global _scheduler_started
 
 	if scheduler.running:
 		return scheduler
 
-	scheduler.add_job(
-		sync_nse_universe,
-		trigger="cron",
-		hour=UNIVERSE_SYNC_HOUR,
-		minute=UNIVERSE_SYNC_MINUTE,
-		id="nse_universe_sync",
-		replace_existing=True,
-		coalesce=True,
-		max_instances=1,
-	)
+	coordinated = coordinated_automation()
+	if coordinated:
+		# GitHub retains catalogue ownership. Oracle alone owns the score queue.
+		# No old NSE-only, full-research ingestion competes with that queue.
+		scheduler.add_job(refresh_scores, trigger="cron", hour="1,5,9,13,17,21",
+			minute=15, id="score_refresh", replace_existing=True,
+			coalesce=True, max_instances=1, misfire_grace_time=900)
+		# Refresh completed sessions, not intraday quotes. The service checks
+		# market-local dates and actual benchmark bars.
+		for market, hour, minute in (("IN", 19, 30), ("US", 7, 30)):
+			scheduler.add_job(refresh_alpha_prices, trigger="cron", hour=hour,
+				minute=minute, args=[market], id=f"alpha_prices_{market.lower()}",
+				replace_existing=True, coalesce=True, max_instances=1,
+				misfire_grace_time=1800)
+	else:
+		scheduler.add_job(
+			sync_nse_universe,
+			trigger="cron",
+			hour=UNIVERSE_SYNC_HOUR,
+			minute=UNIVERSE_SYNC_MINUTE,
+			id="nse_universe_sync",
+			replace_existing=True,
+			coalesce=True,
+			max_instances=1,
+		)
 
-	scheduler.add_job(
-		ingest_stock_data,
-		trigger="interval",
-		hours=INGESTION_INTERVAL_HOURS,
-		id="stock_data_ingestion",
-		replace_existing=True,
-		coalesce=True,
-		max_instances=1,
-		next_run_time=datetime.now(ZoneInfo("Asia/Kolkata")).replace(
-			hour=INGESTION_HOUR, minute=INGESTION_MINUTE, second=0, microsecond=0
-		),
-	)
+		scheduler.add_job(
+			ingest_stock_data,
+			trigger="interval",
+			hours=INGESTION_INTERVAL_HOURS,
+			id="stock_data_ingestion",
+			replace_existing=True,
+			coalesce=True,
+			max_instances=1,
+			next_run_time=datetime.now(ZoneInfo("Asia/Kolkata")).replace(
+				hour=INGESTION_HOUR, minute=INGESTION_MINUTE, second=0, microsecond=0
+			),
+		)
 
 	scheduler.add_job(
 		generate_india,
@@ -218,8 +262,11 @@ def start_scheduler():
 
 	print("=" * 80)
 	print("POFIT Scheduler Started")
-	print(f"NSE Universe Sync      : {UNIVERSE_SYNC_HOUR:02d}:{UNIVERSE_SYNC_MINUTE:02d} IST")
-	print(f"Stock Data Ingestion: every {INGESTION_INTERVAL_HOURS}h starting {INGESTION_HOUR:02d}:{INGESTION_MINUTE:02d} IST")
+	if coordinated:
+		print("Coordinated mode: GitHub catalogue; Oracle score queue and Alpha closes")
+	else:
+		print(f"NSE Universe Sync      : {UNIVERSE_SYNC_HOUR:02d}:{UNIVERSE_SYNC_MINUTE:02d} IST")
+		print(f"Stock Data Ingestion: every {INGESTION_INTERVAL_HOURS}h starting {INGESTION_HOUR:02d}:{INGESTION_MINUTE:02d} IST")
 	print("India Top Picks       : 08:00 IST")
 	print("USA Top Picks         : 09:30 IST")
 	print("=" * 80)

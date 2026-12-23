@@ -147,3 +147,42 @@ continues across operations and processes on the same host.
 Do not expose environment secrets in logs or support requests. A successful
 test run does not demonstrate production freshness; verify the scheduled
 jobs and their timestamps after deployment.
+
+### Coordinated automation (opt-in rollout)
+
+The legacy scheduler remains the default until production verification.
+With `POFIT_AUTOMATION_OWNER=oracle` in the service environment:
+
+- GitHub Universe Sync remains responsible for the main catalogue and Personal
+  synchronization; the Oracle duplicate universe run is not registered.
+- The persistent score queue runs on Oracle every four hours (01:15, 05:15,
+  09:15, 13:15, 17:15 and 21:15 IST); the old NSE-only full ingestion is disabled.
+- Rankings run at their existing times using stored scores and bounded quote
+  refreshes. The scheduled historical NAV writer is intentionally paused in
+  this mode until the existing NAV series is reconciled and independently validated.
+- Alpha close-price acquisition runs at 19:30 IST for India and 07:30 IST for
+  the US, using market-local session dates and completed benchmark bars.
+  These jobs store daily prices, not performance claims.
+- Public quote requests use a price-only refresh instead of downloading
+  financial statements. Historical requests validate their time window and
+  never write intraday bars into the daily cache.
+
+**Cutover sequence:** verify Universe Sync succeeds on main, verify the
+persistent queue is accessible, deploy the tested release to a single Oracle
+scheduler process, and enable the service environment setting. Set the
+GitHub repository variable `POFIT_AUTOMATION_OWNER=oracle` at the same
+cutover so the Score Sync workflow does not compete. Confirm both owners
+and the job outcomes before treating the rollout as complete. Restore both
+settings to `legacy` if the coordinated scheduler cannot be verified.
+Do not enable the new mode before accepting the temporary NAV-publication
+pause. This avoids extending an unverified historical baseline.
+
+**One operational overview:** run `python run_health_check.py` on the
+backend host. It is read-only and summarizes queue counts, Alpha score
+freshness, last stored NAV dates and the host-local budget. It does not
+prove price accuracy, full universe refresh, or project-wide billed egress.
+
+**Alpha close acquisition:** `python run_alpha_closes.py --market IN` is
+a no-write plan. Add `--refresh` only to acquire completed daily prices.
+The same command supports US. It reports incomplete coverage/budget pauses
+and does not alter holdings, scores or NAVs.

@@ -1,0 +1,130 @@
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from app.services.alpha_close_dates import completed_date_cutoff, session_cutoff_timestamp
+from app.services.alpha_price_service import AlphaPriceService
+from app.services.historical_price_service import HistoricalPriceService
+from app.services.yahoo_egress import EgressLimitError
+from app.models.quote import HistoricalPrice, HistoricalResponse
+from app.scheduler import generate_india
+
+
+def test_completed_cutoffs_follow_market_local_time():
+    assert completed_date_cutoff("IN", datetime(2026, 12, 23, 9, tzinfo=timezone.utc)) == date(2026, 12, 22)
+    assert completed_date_cutoff("IN", datetime(2026, 12, 23, 12, tzinfo=timezone.utc)) == date(2026, 12, 23)
+    assert completed_date_cutoff("US", datetime(2026, 12, 23, 1, tzinfo=timezone.utc)) == date(2026, 12, 22)
+    assert completed_date_cutoff("US", datetime(2026, 7, 1, 20, tzinfo=timezone.utc)) == date(2026, 6, 30)
+    assert session_cutoff_timestamp("US", date(2026, 12, 22)).endswith("-05:00")
+    assert session_cutoff_timestamp("US", date(2026, 7, 1)).endswith("-04:00")
+
+
+def test_coordinated_scheduler_does_not_register_duplicate_ingestion():
+    from app import scheduler
+    fake = MagicMock()
+    fake.running = False
+    with patch.object(scheduler, "scheduler", fake), patch.object(scheduler, "coordinated_automation", return_value=True), patch.object(scheduler, "_scheduler_started", False):
+        scheduler.start_scheduler()
+    ids = {call.kwargs["id"] for call in fake.add_job.call_args_list}
+    assert ids == {"score_refresh", "alpha_prices_in", "alpha_prices_us", "india_top_picks", "usa_top_picks"}
+
+
+def test_coordinated_ranking_does_not_publish_legacy_nav():
+    from app import scheduler
+    with patch.object(scheduler, "coordinated_automation", return_value=True), patch.object(scheduler, "DailyTopPicksService") as daily, patch.object(scheduler, "AlphaPortfolioService") as alpha, patch.object(scheduler, "PerformanceService") as perf:
+        daily.return_value.generate_country.return_value = [{"symbol": "A"}]
+        generate_india()
+        daily.return_value.generate_country.assert_called_once_with("IN", refresh_budget=0)
+        alpha.return_value.reconcile_market.assert_not_called()
+        perf.assert_not_called()
+
+
+def bar(day, close):
+    return HistoricalPrice(date=date.fromisoformat(day), close=close)
+
+
+def response(symbol="ABC", bars=None):
+    return HistoricalResponse(symbol=symbol, period="1mo", interval="1d",
+        prices=bars if bars is not None else [bar("2026-12-21", 100), bar("2026-12-22", 101), bar("2026-12-23", 200)])
+
+
+def test_alpha_close_job_includes_removed_holdings_and_excludes_open_session():
+    svc = AlphaPriceService.__new__(AlphaPriceService)
+    svc.yahoo = MagicMock()
+    svc.yahoo.get_historical_prices.return_value = response()
+    svc.price_service = MagicMock()
+    svc.price_service.store_prices.side_effect = lambda symbol, rows, source: len(rows)
+    svc.price_service.has_verified_daily_bars.return_value = False
+    svc._resolve_symbol = lambda s: s
+    with patch("app.services.alpha_price_service.supabase") as db, patch("app.services.alpha_price_service.AlphaHistoryRepository") as history:
+        db.table.return_value.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[{"symbol": "NEW"}])
+        history.return_value.get_events_before.return_value = [{"symbol": "OLD", "action": "ADD"}]
+        report = svc.refresh_recent_market("IN", datetime(2026, 12, 23, 9, tzinfo=timezone.utc))
+    assert report["session"] == "2026-12-22"
+    assert report["previous_session"] == "2026-12-21"
+    assert set(report["covered"]) == {"^NSEI", "NEW", "OLD"}
+    for call in svc.price_service.store_prices.call_args_list:
+        assert call.kwargs["source"] == "yahoo_alpha_daily"
+        assert all(b["date"] <= "2026-12-22" for b in call.args[1])
+
+
+def test_alpha_budget_pause_marks_remaining_symbols_and_stops():
+    svc = AlphaPriceService.__new__(AlphaPriceService)
+    svc.yahoo = MagicMock()
+    svc.yahoo.get_historical_prices.side_effect = [response(), EgressLimitError("budget")]
+    svc.price_service = MagicMock()
+    svc.price_service.store_prices.side_effect = lambda symbol, rows, source: len(rows)
+    svc.price_service.has_verified_daily_bars.return_value = False
+    svc._resolve_symbol = lambda s: s
+    with patch("app.services.alpha_price_service.supabase") as db, patch("app.services.alpha_price_service.AlphaHistoryRepository") as history:
+        db.table.return_value.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[{"symbol": "A"}, {"symbol": "B"}])
+        history.return_value.get_events_before.return_value = []
+        report = svc.refresh_recent_market("IN", datetime(2026, 12, 23, 9, tzinfo=timezone.utc))
+    assert report["budget_paused"] and report["missing"] == ["A", "B"]
+    assert svc.yahoo.get_historical_prices.call_count == 2
+
+
+def test_quote_cache_uses_provider_timestamp_and_only_price_refresh():
+    from app.routers import quote
+    value = {"symbol": "ABC", "company_name": "ABC", "current_price": 100,
+             "market_timestamp": datetime.now(timezone.utc).isoformat()}
+    with patch.object(quote, "stock_data_repo") as repo, patch.object(quote, "market_service") as market:
+        repo.get_quote_data.return_value = {"quote_json": value}
+        assert quote.get_quote("ABC").current_price == 100
+        market.refresh_quote.assert_not_called()
+        value["market_timestamp"] = "2026-01-01T00:00:00Z"
+        market.refresh_quote.side_effect = EgressLimitError("budget")
+        assert quote.get_quote("ABC").current_price == 100
+        market.refresh_quote.assert_called_once_with("ABC")
+        market.get_stock.assert_not_called()
+
+
+def test_daily_cache_does_not_claim_short_or_incomplete_period():
+    today = date(2026, 12, 23)
+    assert HistoricalPriceService._start_date("1mo", today) == date(2026, 11, 23)
+    assert HistoricalPriceService._start_date("5d", today) is None
+    assert not HistoricalPriceService.covers_requested_period([{"date": "2026-12-22"}], "1mo", today)
+    days = [today - timedelta(days=i) for i in range(1, 31)]
+    valid = [{"date": d.isoformat()} for d in days if d.weekday() < 5]
+    assert HistoricalPriceService.covers_requested_period(valid, "1mo", today)
+
+
+def test_intraday_history_never_reads_or_writes_daily_cache():
+    from app.routers import historical
+    with patch.object(historical, "historical_price_service") as cache, patch.object(historical, "_resolve_symbol", return_value="ABC"), patch.object(historical.yahoo_service, "get_historical_prices", return_value=response()):
+        historical.get_historical_prices("ABC", "1mo", "1h")
+        cache.get_cached_prices.assert_not_called()
+        cache.store_prices.assert_not_called()
+
+
+def test_health_ledger_read_only(tmp_path):
+    import sqlite3
+    from run_health_check import ledger_status
+    absent = tmp_path / "absent.sqlite3"
+    assert ledger_status(absent)["status"] == "missing" and not absent.exists()
+    path = tmp_path / "ledger.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE egress_daily(day TEXT, used_bytes INTEGER, request_count INTEGER)")
+        conn.execute("INSERT INTO egress_daily VALUES (?, ?, ?)", (datetime.now(timezone.utc).date().isoformat(), 42, 3))
+    result = ledger_status(path)
+    assert result["accounted_bytes"] == 42 and result["requests"] == 3
