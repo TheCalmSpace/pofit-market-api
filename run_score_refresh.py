@@ -1,15 +1,18 @@
+import argparse
 import logging
 import sys
 
 logging.basicConfig(level=logging.INFO)
 sys.path.insert(0, ".")
 
-from dotenv import load_dotenv
-load_dotenv()
-
-from app.services.score_refresh_worker import ScoreRefreshWorker
-
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run the bounded POFIT score refresh worker.")
+    parser.parse_args()
+
+    from dotenv import load_dotenv
+    load_dotenv()
+    from app.services.score_refresh_worker import ScoreRefreshWorker
+
     worker = ScoreRefreshWorker()
     report = worker.run_multiple_batches()
     print(f"Batches: {report['batches']}, Processed: {report['total_processed']}, Success: {report['total_success']}, Failed: {report['total_failed']}, Runtime: {report['runtime_seconds']}s")
