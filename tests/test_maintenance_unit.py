@@ -56,3 +56,88 @@ def test_market_time_not_invented():
     assert parse_market_timestamp("2026-12-08T15:30:00+05:30").isoformat() == "2026-12-08T10:00:00+00:00"
     assert parse_market_timestamp(0) is None
     assert parse_market_timestamp(float("nan")) is None
+
+
+def test_alpha_view_uses_latest_score_without_mutating_holdings():
+    from datetime import datetime, timezone
+    from app.services.alpha_score_view import SCORE_FIELDS, with_latest_scores
+    now = datetime(2026, 12, 23, tzinfo=timezone.utc)
+    original = {"symbol": "ABC", "entry_price": 100, "overall_score": 70}
+    score = dict.fromkeys(SCORE_FIELDS, 0)
+    rows = [{"symbol": "ABC", "score_json": score, "score_calculated_at": "2026-12-22T12:00:00"}]
+    result = with_latest_scores([original], rows, now)[0]
+    assert result["overall_score"] == 0 and result["score_status"] == "fresh"
+    assert result["entry_price"] == original["entry_price"]
+    assert original["overall_score"] == 70
+    rows[0]["score_calculated_at"] = "2026-11-01T00:00:00Z"
+    assert with_latest_scores([original], rows, now)[0]["score_status"] == "stale"
+    rows[0]["score_json"] = {"overall_score": None}
+    result = with_latest_scores([original], rows, now)[0]
+    assert result["overall_score"] == 70 and result["score_status"] == "unverified"
+
+
+def test_shared_transport_operation_limit_does_not_poison_next_operation():
+    from app.services.yahoo_egress import SharedYahooSession
+    from app.services.yahoo_run_scope import yahoo_run
+    import pytest
+    budget = MagicMock()
+    budget.reserve.return_value = (100, 1)
+    session = SharedYahooSession(max_requests=1, max_response_bytes=100, budget=budget)
+    with patch("app.services.yahoo_egress.Session.request", return_value=MagicMock(content=b"OK")) as http:
+        with yahoo_run():
+            session.request("GET", "https://example.invalid")
+            with yahoo_run():
+                with pytest.raises(EgressLimitError):
+                    session.request("GET", "https://example.invalid")
+        with yahoo_run():
+            session.request("GET", "https://example.invalid")
+        assert http.call_count == 2
+        assert budget.reserve.call_count == 2
+        assert budget.release.call_count == 2
+    session.close()
+
+
+def test_queue_enrolls_only_missing_active_symbols_and_sets_alpha_priority():
+    from types import SimpleNamespace
+    with patch("app.services.score_refresh_worker._queue_table_exists", return_value=True), patch(
+        "app.services.score_refresh_worker.MarketDataService"
+    ):
+        worker = ScoreRefreshWorker()
+    with patch("app.services.score_refresh_worker.supabase") as db, patch(
+        "app.services.score_refresh_worker.AlphaPortfolioRepository"
+    ) as alpha:
+        alpha.return_value.get_all.side_effect = [[{"symbol": "ALPHA"}], [{"symbol": "US"}]]
+        queue = MagicMock()
+        stocks = MagicMock()
+        db.table.side_effect = lambda name: queue if name == "score_refresh_queue" else stocks
+        queue.select.return_value.order.return_value.range.return_value.execute.return_value = SimpleNamespace(
+            data=[{"symbol": "OLD"}, {"symbol": "ALPHA"}]
+        )
+        stocks.select.return_value.order.return_value.eq.return_value.range.return_value.execute.return_value = SimpleNamespace(
+            data=[{"symbol": "ALPHA"}, {"symbol": "US"}, {"symbol": "NEW"}]
+        )
+        worker.prepare_queue()
+        assert worker.priority_symbols == ["ALPHA", "US"]
+        queue.upsert.assert_called_once_with(
+            [{"symbol": "NEW"}, {"symbol": "US"}],
+            on_conflict="symbol", ignore_duplicates=True, returning="minimal",
+        )
+
+
+def test_due_alpha_jobs_precede_general_jobs():
+    from types import SimpleNamespace
+    with patch("app.services.score_refresh_worker._queue_table_exists", return_value=True), patch(
+        "app.services.score_refresh_worker.MarketDataService"
+    ):
+        worker = ScoreRefreshWorker()
+    worker.priority_symbols = ["ALPHA"]
+    with patch("app.services.score_refresh_worker.supabase") as db:
+        due = db.table.return_value.select.return_value.in_.return_value.or_.return_value
+        due.in_.return_value.order.return_value.order.return_value.limit.return_value.execute.return_value = SimpleNamespace(
+            data=[{"symbol": "ALPHA", "attempts": 2}]
+        )
+        due.order.return_value.order.return_value.order.return_value.limit.return_value.execute.return_value = SimpleNamespace(
+            data=[{"symbol": "ALPHA"}, {"symbol": "GENERAL"}]
+        )
+        assert worker.get_pending_symbols(2) == ["ALPHA", "GENERAL"]
+        assert worker._attempts["ALPHA"] == 2

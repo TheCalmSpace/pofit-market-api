@@ -7,6 +7,7 @@ from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
 from app.repositories.alpha_history_repository import AlphaHistoryRepository
 from app.repositories.stock_data_repository import StockDataRepository
 from app.services.market_data_service import MarketDataService
+from app.services.alpha_membership_audit import membership_audit
 
 
 def _stable_unique(symbols) -> List[str]:
@@ -67,6 +68,11 @@ class AlphaPortfolioService:
         if current_price is None or float(current_price) <= 0:
             raise ValueError(f"No valid current price for {symbol}")
         return float(current_price)
+
+    def audit_membership(self, market: str) -> dict:
+        holdings = self.alpha_repo.get_all(market)
+        events = self.history_repo.get_events_before(market, datetime.now(timezone.utc).isoformat())
+        return membership_audit(holdings, events)
 
     def reconcile_all(self) -> Dict[str, int]:
         """Reconcile both supported markets and return resulting sizes.

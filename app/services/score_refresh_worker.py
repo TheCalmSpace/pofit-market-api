@@ -4,7 +4,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
+from app.services.yahoo_run_scope import bounded_yahoo_run
 from app.core.supabase import supabase
+from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
+from app.utils.postgrest import batched
 from app.services.market_data_service import MarketDataService
 from app.services.yahoo_egress import EgressLimitError
 from app.services.yahoo_service import SymbolNotFoundError
@@ -33,6 +36,7 @@ class ScoreRefreshWorker:
         self.use_queue = _queue_table_exists()
         self.worker_id = str(uuid4())
         self._attempts = {}
+        self.priority_symbols = []
 
     def recover_abandoned_locks(self) -> int:
         if not self.use_queue:
@@ -59,20 +63,64 @@ class ScoreRefreshWorker:
             return self._get_pending_from_queue(limit)
         return self._get_pending_from_stock_data(limit)
 
+    def prepare_queue(self) -> None:
+        """Enroll active symbols once and prioritize current Alpha holdings."""
+        if not self.use_queue:
+            raise RuntimeError("Score refresh queue unavailable; refusing untracked refresh")
+        self.priority_symbols = list(dict.fromkeys(
+            row["symbol"].upper()
+            for market in ("IN", "US")
+            for row in AlphaPortfolioRepository().get_all(market)
+            if row.get("symbol")
+        ))
+        def paged_symbols(table, active=False):
+            symbols = set()
+            offset = 0
+            while True:
+                query = supabase.table(table).select("symbol").order("symbol")
+                if active:
+                    query = query.eq("is_active", True)
+                rows = query.range(offset, offset + 999).execute().data or []
+                symbols.update(row["symbol"] for row in rows)
+                if len(rows) < 1000:
+                    return symbols
+                offset += 1000
+
+        existing = paged_symbols("score_refresh_queue")
+        active = paged_symbols("stocks", active=True)
+        missing = sorted(active - existing)
+        for batch in batched(missing, 200):
+            supabase.table("score_refresh_queue").upsert(
+                [{"symbol": symbol} for symbol in batch],
+                on_conflict="symbol", ignore_duplicates=True, returning="minimal",
+            ).execute()
+        logger.info("Score queue: %d active, %d enrolled, %d Alpha priorities",
+                    len(active), len(missing), len(self.priority_symbols))
+
     def _get_pending_from_queue(self, limit: int) -> List[str]:
         cutoff = datetime.now(timezone.utc).isoformat()
-        r = (
-            supabase.table("score_refresh_queue")
-            .select("symbol, attempts")
-            .in_("status", ["pending", "failed", "completed"])
-            .or_(f"next_retry_at.is.null,next_retry_at.lte.{cutoff}")
-            .order("next_retry_at", nullsfirst=True)
-            .order("priority")
-            .order("created_at")
-            .limit(limit)
-            .execute()
-        )
-        self._attempts = {row["symbol"]: row.get("attempts") or 0 for row in (r.data or [])}
+
+        def due():
+            return (supabase.table("score_refresh_queue")
+                    .select("symbol, attempts")
+                    .in_("status", ["pending", "failed", "completed"])
+                    .or_(f"next_retry_at.is.null,next_retry_at.lte.{cutoff}"))
+
+        priority = []
+        if self.priority_symbols:
+            priority = (due().in_("symbol", self.priority_symbols)
+                        .order("last_attempt_at", nullsfirst=True)
+                        .order("symbol").limit(limit).execute().data or [])
+        remaining = limit - len(priority)
+        general = []
+        if remaining:
+            general = (due().order("last_attempt_at", nullsfirst=True)
+                       .order("priority").order("created_at")
+                       .limit(limit).execute().data or [])
+        self._attempts = {}
+        for row in priority + general:
+            self._attempts.setdefault(row["symbol"], row.get("attempts") or 0)
+        self._attempts = dict(list(self._attempts.items())[:limit])
         return list(self._attempts)
 
     def _get_pending_from_stock_data(self, limit: int) -> List[str]:
@@ -184,6 +232,7 @@ class ScoreRefreshWorker:
             "queue_mode": self.use_queue,
         }
 
+    @bounded_yahoo_run
     def run_multiple_batches(self) -> Dict[str, Any]:
         start_time = time.time()
         total_processed = 0
@@ -191,6 +240,7 @@ class ScoreRefreshWorker:
         total_failed = 0
         batches = 0
         budget_exhausted = False
+        self.prepare_queue()
         self.recover_abandoned_locks()
         while batches < MAX_BATCHES and (time.time() - start_time) < MAX_RUNTIME_SECONDS:
             batch = self.run_batch()

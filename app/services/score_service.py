@@ -3,6 +3,7 @@ from typing import List
 
 from app.models.metrics import MetricsResponse
 from app.models.score import ScoreResponse, ScoreSummary
+from app.services.growth_coverage import growth_coverage
 
 
 class ScoreService:
@@ -34,6 +35,7 @@ class ScoreService:
             overall_score=overall_score,
             grade=self._grade(overall_score),
             growth_score=round(growth_score, 2),
+            **growth_coverage(metrics.model_dump()),
             quality_score=round(quality_score, 2),
             financial_strength_score=round(financial_strength_score, 2),
             valuation_score=round(valuation_score, 2),

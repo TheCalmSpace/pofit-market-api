@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+from app.services.yahoo_run_scope import bounded_yahoo_run
 from app.core.supabase import supabase
 from app.repositories.stock_repository import StockRepository
 from app.repositories.stock_data_repository import StockDataRepository
@@ -184,6 +185,7 @@ class StockDataIngestionService:
             logger.exception("Unexpected error refreshing %s: %s", symbol, exc)
             return False
 
+    @bounded_yahoo_run
     def run(self) -> IngestionReport:
         start = time.time()
         report = IngestionReport()

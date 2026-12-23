@@ -10,7 +10,7 @@ from app.services import (
     SymbolNotFoundError,
 )
 from app.services.market_data_service import MarketDataService
-from app.services.yahoo_egress import create_yahoo_service
+from app.services.yahoo_egress import create_yahoo_service, EgressLimitError
 from app.services.historical_price_service import HistoricalPriceService
 from app.utils.symbol import resolve_yahoo_symbol
 
@@ -40,9 +40,11 @@ def get_historical_prices(
     interval: str = Query("1d", min_length=2),
 ) -> HistoricalResponse:
     try:
-        # Try cache first
-        cached_prices = historical_price_service.get_cached_prices(symbol)
-        if cached_prices:
+        # Validate both arguments before consulting a daily-only cache.
+        period = yahoo_service._normalize_period(period)
+        interval = yahoo_service._normalize_interval(interval)
+        cached_prices = historical_price_service.get_cached_prices(symbol, period) if interval == "1d" else None
+        if cached_prices and historical_price_service.covers_requested_period(cached_prices, period):
             return HistoricalResponse(
                 symbol=symbol.upper(),
                 period=period,
@@ -58,10 +60,17 @@ def get_historical_prices(
                 period=period,
                 interval=interval,
             )
+            if not result.prices and cached_prices:
+                return HistoricalResponse(symbol=symbol.upper(), period=period, interval=interval,
+                    prices=cached_prices, data_status="partial",
+                    unavailable_reason="Cached history does not cover the full current period.")
             # Store in cache for future requests
             try:
-                if hasattr(result, "prices") and result.prices:
-                    historical_price_service.store_prices(symbol, result.prices)
+                if interval == "1d" and hasattr(result, "prices") and result.prices:
+                    historical_price_service.store_prices(
+                        symbol, [dict(p.model_dump(), date=p.date.isoformat()) for p in result.prices],
+                        source="yahoo_daily",
+                    )
             except Exception:
                 pass
             return result
@@ -75,11 +84,17 @@ def get_historical_prices(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=str(exc),
             ) from exc
-        except MarketDataUnavailableError as exc:
+        except (MarketDataUnavailableError, EgressLimitError) as exc:
+            if cached_prices:
+                return HistoricalResponse(symbol=symbol.upper(), period=period, interval=interval,
+                    prices=cached_prices, data_status="partial",
+                    unavailable_reason="Cached history does not cover the full current period.")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=str(exc),
             ) from exc
+    except InvalidMarketDataRequestError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except HTTPException:
         raise
     except Exception as exc:
