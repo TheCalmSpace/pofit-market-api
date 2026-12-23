@@ -84,14 +84,17 @@ class AlphaHistoryRepository:
 
 		return result.data or []
 
-	def get_events_before(self, market: str, timestamp: str) -> List[Dict[str, Any]]:
+	def get_events_before(self, market: str, timestamp: str, *, since: Optional[str] = None) -> List[Dict[str, Any]]:
 		"""Chronological, paginated event history through a specific session close."""
 		rows = []
 		offset = 0
 		while True:
-			page = (supabase.table(self.TABLE).select("id,symbol,action,performed_at")
-				.eq("market", market.upper()).lte("performed_at", timestamp)
-				.order("performed_at").order("id").range(offset, offset + 999).execute()).data or []
+			query = (supabase.table(self.TABLE).select("id,symbol,action,performed_at")
+				.eq("market", market.upper()).lte("performed_at", timestamp))
+			if since is not None:
+				query = query.gte("performed_at", since)
+			page = (query.order("performed_at").order("id")
+				.range(offset, offset + 999).execute()).data or []
 			rows.extend(page)
 			if len(page) < 1000:
 				return rows
