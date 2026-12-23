@@ -92,6 +92,32 @@ class HistoricalPriceService:
                 continue
         return set(sessions) <= valid
 
+    def verified_close_dates(self, symbols: List[str], start: date, end: date) -> Dict[str, set]:
+        """Paginated minimal read of only completed-session Alpha close dates."""
+        result = {symbol.upper(): set() for symbol in symbols}
+        names = sorted(result)
+        for index in range(0, len(names), 20):
+            offset = 0
+            while True:
+                rows = (
+                    supabase.table("historical_prices").select("symbol,trade_date,close")
+                    .in_("symbol", names[index:index + 20]).eq("source", "yahoo_alpha_daily")
+                    .gte("trade_date", start.isoformat()).lte("trade_date", end.isoformat())
+                    .order("symbol").order("trade_date").range(offset, offset + 999)
+                    .execute().data or []
+                )
+                for row in rows:
+                    try:
+                        close = float(row["close"])
+                        if 0 < close < float("inf") and row["symbol"] in result:
+                            result[row["symbol"]].add(str(row["trade_date"]))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                if len(rows) < 1000:
+                    break
+                offset += 1000
+        return result
+
     def store_prices(self, symbol: str, prices: List[Dict[str, Any]], source: str = "yahoo") -> int:
         """Store historical prices in Supabase. Returns count stored."""
         if not prices:
@@ -119,14 +145,13 @@ class HistoricalPriceService:
         if not rows:
             return 0
         try:
-            if source == "yahoo_daily":
-                # Do not overwrite independently sourced, verified Alpha closes.
-                existing = (supabase.table("historical_prices").select("trade_date")
-                            .eq("symbol", symbol.upper()).eq("source", "yahoo_alpha_daily")
-                            .gte("trade_date", min(r["trade_date"] for r in rows))
-                            .lte("trade_date", max(r["trade_date"] for r in rows))
-                            .execute().data or [])
-                protected = {r["trade_date"] for r in existing}
+            if source != "yahoo_alpha_daily":
+                # Legacy/manual history downloads must not downgrade a verified
+                # Alpha close either. Paginate the protection read for long histories.
+                protected = self.verified_close_dates(
+                    [symbol], date.fromisoformat(min(r["trade_date"] for r in rows)),
+                    date.fromisoformat(max(r["trade_date"] for r in rows)),
+                ).get(symbol.upper(), set())
                 rows = [r for r in rows if r["trade_date"] not in protected]
                 if not rows:
                     return 0
