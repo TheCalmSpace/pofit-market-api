@@ -244,11 +244,7 @@ class MarketDataService:
         print(f"YAHOO SYMBOL : {yahoo_symbol}")
         print("=" * 80)
 
-        quote = self.yahoo.get_quote(yahoo_symbol)
-
-        financials = self.yahoo.get_financials(yahoo_symbol)
-
-        history = self.yahoo.get_financial_history(yahoo_symbol)
+        quote, financials, history = self.yahoo.get_stock_snapshot(yahoo_symbol)
 
         self.stock_repo.update_metadata(
             symbol=symbol,
