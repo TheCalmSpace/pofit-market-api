@@ -46,7 +46,7 @@ def get_radar_stocks(
             limit=limit,
         )
     else:
-        stocks = stock_repo.list_all_by_country("IN", limit=limit)
+        stocks = stock_repo.list_country("IN", limit=limit)
 
     results = []
     for stock in stocks:
