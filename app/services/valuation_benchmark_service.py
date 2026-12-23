@@ -1,9 +1,24 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 from statistics import median
 from typing import List, Optional, Dict, Any
 import math
 
 from app.repositories.stock_data_repository import StockDataRepository
 from app.repositories.stock_repository import StockRepository
+
+
+_peer_snapshot = ContextVar("valuation_peer_snapshot", default=None)
+
+
+@contextmanager
+def valuation_peer_snapshot():
+    """Share one peer read across a bounded worker run, never across runs."""
+    token = _peer_snapshot.set({})
+    try:
+        yield
+    finally:
+        _peer_snapshot.reset(token)
 
 
 class ValuationBenchmarkService:
@@ -38,7 +53,13 @@ class ValuationBenchmarkService:
             return None
 
         symbol = symbol.upper()
-        universe = self._load_universe()
+        snapshot = _peer_snapshot.get()
+        if snapshot is None:
+            universe = self._load_universe()
+        else:
+            if "universe" not in snapshot:
+                snapshot["universe"] = self._load_universe()
+            universe = snapshot["universe"]
         company = universe.get(symbol)
 
         if not company:
