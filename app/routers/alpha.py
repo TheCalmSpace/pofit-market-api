@@ -1,4 +1,5 @@
 from typing import List, Optional
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Query
 
@@ -7,6 +8,7 @@ from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
 from app.repositories.portfolio_performance_repository import PortfolioPerformanceRepository
 from app.repositories.alpha_history_repository import AlphaHistoryRepository
 from app.services.performance_service import PerformanceService
+from app.services.automation_mode import coordinated_automation
 from app.services.alpha_score_view import with_latest_scores
 from app.repositories.stock_data_repository import StockDataRepository
 import logging
@@ -60,6 +62,20 @@ def history(market: Optional[str] = None, limit: int = 200):
 	return result.data or []
 
 
+def _public_performance_report(market: str, period: str) -> dict:
+    service = PerformanceService()
+    if coordinated_automation():
+        # Existing snapshots extend an unverified price/membership history.
+        # Acquisition now runs independently, but returns must not be
+        # presented as verified until historical reconciliation is approved.
+        return service._not_available(
+            market, period, service.BENCHMARKS.get(market),
+            datetime.now(timezone.utc),
+            "Alpha performance is undergoing historical price and membership validation.",
+        )
+    return service.report_performance(market, period)
+
+
 def _build_performance_summary(market: str) -> dict:
 	"""Build the Alpha performance payload from stored NAV snapshots.
 
@@ -74,8 +90,7 @@ def _build_performance_summary(market: str) -> dict:
 	instead of a fabricated figure.
 	"""
 	market = (market or "").upper()
-	service = PerformanceService()
-	report = service.report_performance(market, "since-inception")
+	report = _public_performance_report(market, "since-inception")
 	snapshot = perf_repo.get_latest(market) or {}
 
 	portfolio_pct = report.get("portfolio_return")
@@ -101,8 +116,8 @@ def _build_performance_summary(market: str) -> dict:
 		"benchmark_return": benchmark_pct,
 		"alpha": alpha,
 		"excess_return": excess_return,
-		"portfolio_nav": snapshot.get("portfolio_nav"),
-		"benchmark_nav": snapshot.get("benchmark_nav"),
+		"portfolio_nav": snapshot.get("portfolio_nav") if not coordinated_automation() else None,
+		"benchmark_nav": snapshot.get("benchmark_nav") if not coordinated_automation() else None,
 		"as_of": snapshot.get("as_of") or report.get("as_of"),
 		"date": snapshot.get("date"),
 		"holdings_count": snapshot.get("holdings_count") or 0,
@@ -129,5 +144,4 @@ def alpha_performance_report(
 		description="Period: 1m, 3m, 6m, 1y, since-inception, or fy2025-26",
 	),
 ):
-	service = PerformanceService()
-	return service.report_performance(market, period)
+	return _public_performance_report(market.upper(), period.lower())
