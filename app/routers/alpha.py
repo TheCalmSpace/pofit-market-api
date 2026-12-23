@@ -7,13 +7,10 @@ from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
 from app.repositories.portfolio_performance_repository import PortfolioPerformanceRepository
 from app.repositories.alpha_history_repository import AlphaHistoryRepository
 from app.services.performance_service import PerformanceService
+from app.services.alpha_score_view import with_latest_scores
+from app.repositories.stock_data_repository import StockDataRepository
+import logging
 from app.core.supabase import supabase
-
-
-router = APIRouter(
-	prefix="/alpha",
-	tags=["Alpha"],
-)
 
 
 router = APIRouter(
@@ -25,16 +22,28 @@ router = APIRouter(
 alpha_repo = AlphaPortfolioRepository()
 history_repo = AlphaHistoryRepository()
 perf_repo = PortfolioPerformanceRepository()
+score_repo = StockDataRepository()
+logger = logging.getLogger(__name__)
+
+
+def _holdings_with_scores(market):
+    holdings = alpha_repo.get_all(market)
+    try:
+        cached = score_repo.get_alpha_scores([h["symbol"] for h in holdings if h.get("symbol")])
+    except Exception:
+        logger.exception("Could not read latest Alpha scores for %s", market)
+        cached = []
+    return with_latest_scores(holdings, cached)
 
 
 @router.get("/india")
 def india():
-	return alpha_repo.get_all("IN")
+	return _holdings_with_scores("IN")
 
 
 @router.get("/us")
 def us():
-	return alpha_repo.get_all("US")
+	return _holdings_with_scores("US")
 
 
 @router.get("/history")

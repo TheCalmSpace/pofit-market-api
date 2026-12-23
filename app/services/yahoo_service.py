@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set
 import yfinance as yf
 from curl_cffi.requests import Session
 
+from app.services.yahoo_run_scope import bounded_yahoo_run
 from app.models import (
     FinancialHistoryAnnualItem,
     FinancialHistoryResponse,
@@ -135,6 +136,7 @@ class YahooService:
         self._session = session
         self._historical_session = historical_session or session
 
+    @bounded_yahoo_run
     def get_quote(self, symbol: str) -> QuoteResponse:
         normalized_symbol = self._normalize_symbol(symbol)
         ticker = yf.Ticker(normalized_symbol, session=self._session)
@@ -189,6 +191,7 @@ class YahooService:
     ),
       )
 
+    @bounded_yahoo_run
     def search_symbols(self, query: str, max_results: int = 8) -> SearchResponse:
         clean_query = query.strip()
         if not clean_query:
@@ -237,6 +240,7 @@ class YahooService:
 
         return SearchResponse(query=clean_query, results=results)
 
+    @bounded_yahoo_run
     def get_historical_prices(
         self,
         symbol: str,
@@ -300,6 +304,7 @@ class YahooService:
             prices=prices,
         )
 
+    @bounded_yahoo_run
     def get_financials(self, symbol: str) -> FinancialsResponse:
         normalized_symbol = self._normalize_symbol(symbol)
         ticker = yf.Ticker(normalized_symbol, session=self._session)
@@ -449,6 +454,7 @@ class YahooService:
 
         return financials
 
+    @bounded_yahoo_run
     def get_financial_history(self, symbol: str) -> FinancialHistoryResponse:
         normalized_symbol = self._normalize_symbol(symbol)
         ticker = yf.Ticker(normalized_symbol, session=self._session)

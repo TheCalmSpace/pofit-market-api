@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 import math
 from typing import Any, Dict, Optional
 
+from app.services.yahoo_run_scope import bounded_yahoo_run
 from app.repositories.stock_repository import StockRepository
 from app.repositories.stock_data_repository import StockDataRepository
 
@@ -85,6 +86,7 @@ class MarketDataService:
 
         return yahoo_symbol
 
+    @bounded_yahoo_run
     def refresh_quote(
         self,
         symbol: str,
@@ -174,6 +176,7 @@ class MarketDataService:
             self.stock_data_repo.save(symbol, payload)
         return payload
 
+    @bounded_yahoo_run
     def refresh_benchmark_quote(self, symbol: str) -> Dict[str, Any]:
         """Refresh the cached quote for a benchmark index.
 
@@ -216,6 +219,7 @@ class MarketDataService:
 
         return payload
 
+    @bounded_yahoo_run
     def refresh_stock(
         self,
         symbol: str,

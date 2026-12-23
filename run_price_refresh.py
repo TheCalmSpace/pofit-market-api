@@ -9,6 +9,7 @@ sys.path.insert(0, ".")
 from dotenv import load_dotenv
 load_dotenv()
 
+from app.services.yahoo_run_scope import bounded_yahoo_run
 from app.core.supabase import supabase
 from app.services.market_data_service import MarketDataService
 from app.services.yahoo_egress import EgressLimitError
@@ -95,6 +96,7 @@ def prioritize_stocks(stocks, metadata):
     return result
 
 
+@bounded_yahoo_run
 def main():
     parser = argparse.ArgumentParser(description="Lightweight price-only refresh")
     parser.add_argument("--limit", type=int, default=25, help="Max stocks to refresh")

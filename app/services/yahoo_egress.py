@@ -9,6 +9,7 @@ from curl_cffi.requests import Response, Session
 from requests import Session as RequestsSession
 
 from app.services.yahoo_service import YahooService
+from app.services.yahoo_run_scope import yahoo_run
 
 
 DAILY_BUDGET_DB = (
@@ -335,6 +336,32 @@ class BoundedYahooSessionCompat(BoundedSessionMixin, Session):
         return response
 
 
+class SharedYahooSession(BoundedYahooSessionCompat):
+    """Shared transport with operation-local counters and the same daily ledger."""
+
+    def request(self, method: str, url: str, **kwargs: Any) -> Response:
+        with yahoo_run() as usage:
+            if usage.requests >= self.max_requests:
+                raise EgressLimitError("HTTP request limit reached for this run.")
+            if usage.bytes >= self.max_response_bytes:
+                raise EgressLimitError("Response-byte limit reached for this run.")
+            reserved, _ = self._budget.reserve(
+                self.max_response_bytes - usage.bytes,
+                self.max_requests - usage.requests,
+            )
+            usage.requests += 1
+            kwargs["stream"] = False
+            # On uncertain transport failure retain the reservation conservatively.
+            response = Session.request(self, method, url, **kwargs)
+            actual = len(response.content or b"")
+            usage.bytes += actual
+            self._release_budget(reserved, actual)
+            if actual > reserved:
+                response.close()
+                raise EgressLimitError("Response exceeded its reserved egress budget.")
+            return response
+
+
 class BoundedNSESession(BoundedSessionMixin, RequestsSession):
     """requests Session with shared project-wide egress limits."""
 
@@ -418,7 +445,7 @@ def get_shared_yahoo_session() -> BoundedYahooSessionCompat:
     """
     global _shared_yahoo_session
     if _shared_yahoo_session is None:
-        _shared_yahoo_session = BoundedYahooSessionCompat()
+        _shared_yahoo_session = SharedYahooSession()
     return _shared_yahoo_session
 
 

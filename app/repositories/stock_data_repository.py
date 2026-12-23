@@ -122,13 +122,26 @@ class StockDataRepository:
 
         return result.data[0]["updated_at"]
 
+    def get_alpha_scores(self, symbols: List[str]) -> List[Dict[str, Any]]:
+        """Only the current score and its real computation timestamp."""
+        results = []
+        for batch in batched(normalized_unique_symbols(symbols), SYMBOL_BATCH_SIZE):
+            response = (
+                supabase.table("stock_data")
+                .select("symbol,score_json,score_calculated_at")
+                .in_("symbol", batch)
+                .execute()
+            )
+            results.extend(response.data or [])
+        return results
+
     def get_many_for_top_picks(
         self,
         symbols: List[str],
     ) -> List[Dict[str, Any]]:
         """Return cached stock_data for multiple symbols for Top Picks.
 
-        Selects only: symbol, eligibility_json, score_json, cache_status, updated_at
+        Selects only: symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at
 
         Symbols are requested in batches of `SYMBOL_BATCH_SIZE`. A single
         request covering the whole universe builds an `or=(symbol.eq.X,...)`
@@ -151,7 +164,7 @@ class StockDataRepository:
 
             result = (
                 supabase.table("stock_data")
-                .select("symbol, eligibility_json, score_json, cache_status, updated_at")
+                .select("symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at")
                 .or_(or_filter)
                 .execute()
             )
@@ -230,11 +243,11 @@ class StockDataRepository:
     def get_for_top_picks(self, symbol: str) -> Optional[Dict[str, Any]]:
         """Return cached stock_data for a single symbol for Top Picks.
 
-        Selects only: symbol, eligibility_json, score_json, cache_status, updated_at
+        Selects only: symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at
         """
         result = (
             supabase.table("stock_data")
-            .select("symbol, eligibility_json, score_json, cache_status, updated_at")
+            .select("symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at")
             .eq("symbol", symbol.upper())
             .limit(1)
             .execute()

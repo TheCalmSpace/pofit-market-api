@@ -2,6 +2,7 @@ import logging
 import os
 from typing import Any, Dict, List, Optional, Set
 
+from app.services.yahoo_run_scope import bounded_yahoo_run
 from app.repositories.stock_repository import StockRepository
 from app.repositories.daily_top_picks_repository import (
     DailyTopPicksRepository,
@@ -66,6 +67,7 @@ class DailyTopPicksService:
             "USA": len(usa),
         }
 
+    @bounded_yahoo_run
     def generate_country(
         self,
         country: str,
@@ -256,6 +258,9 @@ class DailyTopPicksService:
             )
 
         print(f"{country}: Saving {len(rows)} rows")
+
+        if not rows:
+            return []  # Preserve last-known-good ranking on an incomplete run.
 
         self.repository.replace_country(
             country=country,

@@ -2,6 +2,7 @@ import logging
 from datetime import datetime, timedelta, date
 from typing import Any, Dict, List, Optional, Set
 
+from app.services.yahoo_run_scope import bounded_yahoo_run
 from app.core.supabase import supabase
 from app.repositories.stock_repository import StockRepository
 from app.services.historical_price_service import HistoricalPriceService
@@ -78,6 +79,7 @@ class AlphaPriceService:
         except Exception:
             return symbol
 
+    @bounded_yahoo_run
     def ingest_all(self) -> Dict[str, Any]:
         """Ingest prices for all Alpha instruments. Returns summary."""
         symbols = self.get_required_symbols()

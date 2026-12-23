@@ -250,7 +250,7 @@ class TestStockDataRepositoryTopPicksLookup:
         StockDataRepository().get_many_for_top_picks(["RELIANCE"])
 
         assert selected == [
-            "symbol, eligibility_json, score_json, cache_status, updated_at"
+            "symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at"
         ]
 
 

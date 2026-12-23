@@ -83,8 +83,11 @@ def generate_india():
 	alpha_service = AlphaPortfolioService()
 
 	try:
-		count = alpha_service.reconcile_market("IN")
-		print(f"Alpha portfolio updated; holdings={count} (IN)")
+		if result:
+			count = alpha_service.reconcile_market("IN")
+			print(f"Alpha portfolio updated; holdings={count} (IN)")
+		else:
+			logger.warning("No eligible picks for IN; keeping existing Alpha holdings")
 	except Exception:
 		logger.exception("Alpha portfolio update failed for IN")
 
@@ -110,8 +113,11 @@ def generate_usa():
 	alpha_service = AlphaPortfolioService()
 
 	try:
-		count = alpha_service.reconcile_market("US")
-		print(f"Alpha portfolio updated; holdings={count} (US)")
+		if result:
+			count = alpha_service.reconcile_market("US")
+			print(f"Alpha portfolio updated; holdings={count} (US)")
+		else:
+			logger.warning("No eligible picks for US; keeping existing Alpha holdings")
 	except Exception:
 		logger.exception("Alpha portfolio update failed for US")
 
