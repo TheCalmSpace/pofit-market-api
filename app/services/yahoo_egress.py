@@ -9,6 +9,7 @@ from curl_cffi.requests import Response, Session
 from requests import Session as RequestsSession
 
 from app.services.yahoo_service import YahooService
+from app.services.egress_errors import EgressLimitError, RunEgressLimitError
 from app.services.yahoo_run_scope import yahoo_run
 
 
@@ -33,10 +34,6 @@ SHARED_MAX_REQUESTS = 50
 # NSE-specific caps (smaller responses, fewer requests per run).
 NSE_MAX_RESPONSE_BYTES = 2_000_000
 NSE_MAX_REQUESTS = 10000
-
-
-class EgressLimitError(RuntimeError):
-    """Raised before a request or response exceeds the project budget."""
 
 
 class EgressBudget:
@@ -342,9 +339,9 @@ class SharedYahooSession(BoundedYahooSessionCompat):
     def request(self, method: str, url: str, **kwargs: Any) -> Response:
         with yahoo_run() as usage:
             if usage.requests >= self.max_requests:
-                raise EgressLimitError("HTTP request limit reached for this run.")
+                raise RunEgressLimitError("HTTP request limit reached for this run.")
             if usage.bytes >= self.max_response_bytes:
-                raise EgressLimitError("Response-byte limit reached for this run.")
+                raise RunEgressLimitError("Response-byte limit reached for this run.")
             reserved, _ = self._budget.reserve(
                 self.max_response_bytes - usage.bytes,
                 self.max_requests - usage.requests,
