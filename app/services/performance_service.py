@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import json
 
+from app.services.alpha_close_dates import OFFICIAL_ALPHA_INCEPTION
 from app.repositories.alpha_history_repository import AlphaHistoryRepository
 from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
 from app.repositories.portfolio_performance_repository import (
@@ -137,10 +138,7 @@ class PerformanceService:
 
 	# Official product inception date for performance reporting.
 	# This is the date from which since-inception periods are measured.
-	OFFICIAL_INCEPTION_DATE = {
-		"IN": date(2026, 9, 12),
-		"US": date(2026, 9, 12),
-	}
+	OFFICIAL_INCEPTION_DATE = OFFICIAL_ALPHA_INCEPTION
 
 	# Period definitions in trading days (not calendar days)
 	PERIOD_TRADING_DAYS = {
