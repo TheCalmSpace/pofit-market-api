@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import math
 
 from app.utils.market_timestamp import parse_market_timestamp
+from app.services.growth_coverage import growth_coverage
 
 SCORE_FIELDS = (
     "overall_score", "growth_score", "quality_score",
@@ -37,10 +38,12 @@ def with_latest_scores(holdings, cached_rows, now=None):
         )
         if valid and timestamp is not None and timestamp <= now:
             row.update({field: score[field] for field in SCORE_FIELDS})
+            row.update(growth_coverage(latest.get("metrics_json")))
             row["score_calculated_at"] = timestamp.isoformat()
             row["score_status"] = "stale" if now - timestamp > timedelta(days=7) else "fresh"
         else:
             # Do not silently replace previously published scores with nulls.
+            row.update(growth_coverage(None))
             row["score_calculated_at"] = None
             row["score_status"] = "unverified"
         result.append(row)

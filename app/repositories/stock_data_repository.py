@@ -128,7 +128,7 @@ class StockDataRepository:
         for batch in batched(normalized_unique_symbols(symbols), SYMBOL_BATCH_SIZE):
             response = (
                 supabase.table("stock_data")
-                .select("symbol,score_json,score_calculated_at")
+                .select("symbol,score_json,score_calculated_at,metrics_json")
                 .in_("symbol", batch)
                 .execute()
             )

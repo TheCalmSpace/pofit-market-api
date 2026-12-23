@@ -128,3 +128,13 @@ def test_health_ledger_read_only(tmp_path):
         conn.execute("INSERT INTO egress_daily VALUES (?, ?, ?)", (datetime.now(timezone.utc).date().isoformat(), 42, 3))
     result = ledger_status(path)
     assert result["accounted_bytes"] == 42 and result["requests"] == 3
+
+
+def test_growth_coverage_distinguishes_missing_and_real_zero():
+    from app.services.growth_coverage import growth_coverage
+    assert growth_coverage(None)["growth_input_status"] == "unverified"
+    assert growth_coverage({"growth": {}})["growth_input_status"] == "missing"
+    result = growth_coverage({"growth": {"revenue_cagr_3y": 0}})
+    assert result == {"growth_input_status": "partial", "growth_input_count": 1}
+    assert growth_coverage({"growth": {"revenue_cagr_3y": 0, "eps_cagr_3y": -2,
+        "free_cash_flow_cagr_3y": 3}})["growth_input_status"] == "available"

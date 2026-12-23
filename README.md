@@ -186,3 +186,14 @@ prove price accuracy, full universe refresh, or project-wide billed egress.
 a no-write plan. Add `--refresh` only to acquire completed daily prices.
 The same command supports US. It reports incomplete coverage/budget pauses
 and does not alter holdings, scores or NAVs.
+
+### Interpreting growth scores
+
+The v1 scoring formula is unchanged. The score endpoint and the enriched
+Alpha holdings now include `growth_input_status` and `growth_input_count`
+for the three 3-year CAGR inputs. `missing` means none of those inputs is
+available; `partial` means only some exist; `unverified` means no metrics
+record was available. A genuine numeric zero is counted as an input.
+Clients should present missing inputs as unavailable, not as evidence of
+zero business growth. No historical score or ranking is recomputed by this
+metadata change.

@@ -24,6 +24,8 @@ class ScoreResponse(BaseModel):
     grade: Optional[str] = None
 
     growth_score: Optional[float] = None
+    growth_input_status: str = "unverified"
+    growth_input_count: Optional[int] = None
 
     quality_score: Optional[float] = None
 

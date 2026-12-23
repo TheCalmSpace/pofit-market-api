@@ -4,6 +4,7 @@ from app.dependencies import get_optional_authenticated_user
 from app.models.score import ScoreResponse
 from app.repositories.stock_data_repository import StockDataRepository
 from app.services.data_quality import DataQualityAssessor
+from app.services.growth_coverage import growth_coverage
 from app.services.data_quality_gate import DataQualityGate
 from app.services.market_data_service import MarketDataService
 from app.services.yahoo_service import (
@@ -83,7 +84,7 @@ def get_score(symbol: str):
             response.data_quality_status = "stale"
             response.company_type = gate_report.company_type
             response.unavailable_metrics = gate_report.unavailable_metrics
-            return response
+            return _annotate_growth(response, raw_cache)
 
     # Apply unified data quality gate
     gate_report = DataQualityGate.assess(
@@ -116,7 +117,7 @@ def get_score(symbol: str):
         response.data_quality_status = "stale"
         response.company_type = gate_report.company_type
         response.unavailable_metrics = gate_report.unavailable_metrics
-        return response
+        return _annotate_growth(response, raw_cache)
 
     if quality["status"] != "fresh":
         return ScoreResponse(
@@ -139,4 +140,13 @@ def get_score(symbol: str):
     response.data_quality_status = "fresh"
     response.company_type = gate_report.company_type
     response.unavailable_metrics = gate_report.unavailable_metrics
+    return _annotate_growth(response, raw_cache)
+
+
+def _annotate_growth(response, cached):
+    coverage = growth_coverage((cached or {}).get("metrics_json"))
+    response.growth_input_status = coverage["growth_input_status"]
+    response.growth_input_count = coverage["growth_input_count"]
+    if coverage["growth_input_status"] == "missing":
+        response.unavailable_metrics = list(dict.fromkeys([*response.unavailable_metrics, "growth_score_inputs"]))
     return response
