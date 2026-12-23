@@ -48,7 +48,15 @@ JOB_TARGETS = (
     "generate_usa",
     "ingest_stock_data",
     "sync_nse_universe",
+    "refresh_scores",
+    "refresh_alpha_prices",
 )
+
+@pytest.fixture(autouse=True)
+def _legacy_mode_for_existing_regressions(monkeypatch):
+    """Legacy contract tests opt in; coordinated-mode tests explicitly override."""
+    monkeypatch.setenv("POFIT_AUTOMATION_OWNER", "legacy")
+
 
 # Jobs the scheduler asked to run while tests were active. Non-empty means
 # the scheduler really did fire during the run.
