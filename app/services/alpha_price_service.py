@@ -164,6 +164,14 @@ class AlphaPriceService:
             report["budget_paused"] = True
         return report
 
+    def refresh_market_prices(self, market: str):
+        """One scheduled pass: recent closes first, then bounded history."""
+        recent = self.refresh_recent_market(market)
+        recovery = None
+        if not recent["budget_paused"]:
+            recovery = self.refresh_historical_market(market)
+        return recent, recovery
+
     @staticmethod
     def _history_period(start: date, cutoff: date):
         """Use the smallest conservative provider window; never request max."""
