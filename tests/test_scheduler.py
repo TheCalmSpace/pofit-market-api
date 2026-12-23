@@ -172,6 +172,8 @@ class TestSchedulerIntegration:
             "generate_usa",
             "ingest_stock_data",
             "sync_nse_universe",
+            "refresh_scores",
+            "refresh_alpha_prices",
         }
 
 
