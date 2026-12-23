@@ -137,9 +137,20 @@ class YahooService:
         self._historical_session = historical_session or session
 
     @bounded_yahoo_run
-    def get_quote(self, symbol: str) -> QuoteResponse:
+    def get_stock_snapshot(self, symbol: str):
+        """Reuse one provider ticker for one full acquisition; never cache across stocks."""
+        normalized = self._normalize_symbol(symbol)
+        ticker = yf.Ticker(normalized, session=self._session)
+        return (
+            self.get_quote(normalized, _ticker=ticker),
+            self.get_financials(normalized, _ticker=ticker),
+            self.get_financial_history(normalized, _ticker=ticker),
+        )
+
+    @bounded_yahoo_run
+    def get_quote(self, symbol: str, *, _ticker: Any = None) -> QuoteResponse:
         normalized_symbol = self._normalize_symbol(symbol)
-        ticker = yf.Ticker(normalized_symbol, session=self._session)
+        ticker = _ticker if _ticker is not None else yf.Ticker(normalized_symbol, session=self._session)
 
         info = self._get_info(ticker=ticker, symbol=normalized_symbol)
         fast_info = self._get_fast_info(ticker=ticker)
@@ -305,9 +316,9 @@ class YahooService:
         )
 
     @bounded_yahoo_run
-    def get_financials(self, symbol: str) -> FinancialsResponse:
+    def get_financials(self, symbol: str, *, _ticker: Any = None) -> FinancialsResponse:
         normalized_symbol = self._normalize_symbol(symbol)
-        ticker = yf.Ticker(normalized_symbol, session=self._session)
+        ticker = _ticker if _ticker is not None else yf.Ticker(normalized_symbol, session=self._session)
 
         info = self._get_info(
     ticker=ticker,
@@ -455,9 +466,9 @@ class YahooService:
         return financials
 
     @bounded_yahoo_run
-    def get_financial_history(self, symbol: str) -> FinancialHistoryResponse:
+    def get_financial_history(self, symbol: str, *, _ticker: Any = None) -> FinancialHistoryResponse:
         normalized_symbol = self._normalize_symbol(symbol)
-        ticker = yf.Ticker(normalized_symbol, session=self._session)
+        ticker = _ticker if _ticker is not None else yf.Ticker(normalized_symbol, session=self._session)
 
         info = self._get_info(ticker=ticker, symbol=normalized_symbol)
         if self._is_invalid_symbol_info(info):
