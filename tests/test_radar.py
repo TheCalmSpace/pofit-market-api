@@ -63,9 +63,9 @@ class TestRadarEndpoint:
         assert len(result) == 1
         assert result[0]["exchange"] == "NSE"
 
-    @patch("app.routers.radar.stock_repo")
+    @patch("app.routers.radar.stock_repo", autospec=True)
     def test_no_status_filter_returns_all(self, mock_repo):
-        mock_repo.list_all_by_country.return_value = [
+        mock_repo.list_country.return_value = [
             {
                 "symbol": "RELIANCE",
                 "company_name": "Reliance Industries",
@@ -75,7 +75,7 @@ class TestRadarEndpoint:
         ]
 
         result = get_radar_stocks(limit=10)
-        mock_repo.list_all_by_country.assert_called_once_with("IN", limit=10)
+        mock_repo.list_country.assert_called_once_with("IN", limit=10)
         assert len(result) == 1
         assert result[0]["symbol"] == "RELIANCE"
 
