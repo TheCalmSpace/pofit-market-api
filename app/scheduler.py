@@ -1,6 +1,6 @@
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -22,6 +22,7 @@ scheduler = BackgroundScheduler(
 )
 _scheduler = scheduler
 _scheduler_started = False
+_score_heartbeat = {}
 logger = logging.getLogger(__name__)
 
 INGESTION_HOUR = int(os.getenv("STOCK_DATA_INGESTION_HOUR", "6"))
@@ -179,13 +180,38 @@ def sync_nse_universe():
 
 
 def refresh_scores():
+	global _score_heartbeat
+	run_status = "failed"
 	try:
 		report = ScoreRefreshWorker().run_multiple_batches()
+		if report["budget_exhausted"]:
+			run_status = "budget_paused"
+		elif report["total_success"]:
+			run_status = "progress"
+		elif not report["total_processed"]:
+			run_status = "idle"
 		logger.info("Score refresh: processed=%s success=%s failed=%s budget_paused=%s",
 			report["total_processed"], report["total_success"],
 			report["total_failed"], report["budget_exhausted"])
 	except Exception:
 		logger.exception("Score refresh failed")
+	finally:
+		_score_heartbeat = {
+			"score_run_at": datetime.now(timezone.utc).isoformat(),
+			"score_run_status": run_status,
+		}
+
+
+def automation_status():
+	"""Minimal operational heartbeat; no secrets or database reads."""
+	running = bool(scheduler.running)
+	return {
+		"owner": "oracle" if coordinated_automation() else "legacy",
+		"scheduler_running": running,
+		"score_job_registered": running and scheduler.get_job("score_refresh") is not None,
+		"score_run_at": _score_heartbeat.get("score_run_at"),
+		"score_run_status": _score_heartbeat.get("score_run_status"),
+	}
 
 
 def refresh_alpha_prices(market: str):
@@ -211,7 +237,7 @@ def start_scheduler():
 			coalesce=True, max_instances=1, misfire_grace_time=900)
 		# Refresh completed sessions, not intraday quotes. The service checks
 		# market-local dates and actual benchmark bars.
-		for market, hour, minute in (("IN", 19, 30), ("US", 7, 30)):
+		for market, hour, minute in (("IN", "19,20", 30), ("US", "7,8", 30)):
 			scheduler.add_job(refresh_alpha_prices, trigger="cron", hour=hour,
 				minute=minute, args=[market], id=f"alpha_prices_{market.lower()}",
 				replace_existing=True, coalesce=True, max_instances=1,
