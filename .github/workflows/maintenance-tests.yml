@@ -1,0 +1,22 @@
+name: Maintenance regression tests
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Deliberately unusable dummy credentials. Never use production secrets in CI.
+      SUPABASE_URL: http://127.0.0.1:54321
+      SUPABASE_SERVICE_ROLE_KEY: test-only-not-a-real-key
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -r requirements.txt apscheduler==3.11.0 pytest==8.3.5
+      - run: python -m pytest -q tests/test_maintenance_unit.py tests/test_price_refresh.py tests/test_stock_data_ingestion.py tests/test_data_quality.py

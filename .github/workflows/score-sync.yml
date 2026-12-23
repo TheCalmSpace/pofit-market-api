@@ -5,6 +5,13 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: score-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   score-sync:
     runs-on: ubuntu-latest

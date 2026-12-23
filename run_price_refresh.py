@@ -12,14 +12,13 @@ load_dotenv()
 from app.core.supabase import supabase
 from app.services.market_data_service import MarketDataService
 from app.services.yahoo_egress import EgressLimitError
+from app.utils.market_timestamp import parse_market_timestamp
 
 # Known invalid/placeholder/test symbols to exclude from automatic refresh
 EXCLUDED_SYMBOLS = {
     "SYM01500", "SYM00000", "NEWCO", "NEWCO2",
     "IEML-RE1", "CUBEINVIT", "DECCANTRAN",
 }
-
-COOLDOWN_HOURS = 24
 
 
 def is_excluded(symbol):
@@ -58,29 +57,12 @@ def fetch_price_metadata():
         for row in r.data:
             sym = row["symbol"]
             quote = row.get("quote_json") or {}
-            ts = quote.get("timestamp") or quote.get("regularMarketTime") or row.get("updated_at")
-            parsed = None
-            if ts:
-                try:
-                    parsed = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-                except (ValueError, TypeError):
-                    parsed = None
+            parsed = parse_market_timestamp(quote.get("market_timestamp"))
             metadata[sym] = parsed
         if len(r.data) < page_size:
             break
         offset += page_size
     return metadata
-
-
-def is_on_cooldown(symbol, metadata):
-    """Check if a symbol failed recently and is on cooldown."""
-    ts = metadata.get(symbol)
-    if ts is None:
-        return False  # Never attempted, not on cooldown
-    # If the price is very old (more than COOLDOWN_HOURS), it's not on cooldown
-    # (it just hasn't been refreshed). Cooldown only applies to recently-failed.
-    # We track this by checking if updated_at is recent but price timestamp is old
-    return False  # Simplified: no cooldown tracking without a separate field
 
 
 def prioritize_stocks(stocks, metadata):
@@ -150,27 +132,21 @@ def main():
     failed = 0
     budget_skipped = 0
 
-    for s in stocks:
+    for index, s in enumerate(stocks):
         sym = s["symbol"]
         try:
             before_ts = metadata.get(sym)
             result = service.refresh_quote(sym, stock=s if s.get("exchange") else None)
             quote = result.get("quote_json") or {} if isinstance(result, dict) else {}
-            ts = quote.get("timestamp") or quote.get("regularMarketTime") or (result.get("updated_at") if isinstance(result, dict) else None)
-            after_ts = None
-            if ts:
-                try:
-                    after_ts = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-                except (ValueError, TypeError):
-                    after_ts = None
-            if after_ts and before_ts and after_ts > before_ts:
+            after_ts = parse_market_timestamp(quote.get("market_timestamp"))
+            if after_ts and (before_ts is None or after_ts > before_ts):
                 updated += 1
                 print(f"  {sym}: UPDATED")
             else:
                 unchanged += 1
                 print(f"  {sym}: unchanged")
         except EgressLimitError as e:
-            budget_skipped += 1
+            budget_skipped = len(stocks) - index
             print(f"  Budget exhausted: {e}")
             break
         except Exception as e:
@@ -178,7 +154,7 @@ def main():
             print(f"  {sym}: FAILED - {str(e)[:100]}")
 
     print(f"\nResults: updated={updated}, unchanged={unchanged}, failed={failed}, budget_skipped={budget_skipped}")
-    sys.exit(0)
+    sys.exit(1 if failed and not updated and not unchanged and not budget_skipped else 0)
 
 
 if __name__ == "__main__":
