@@ -114,7 +114,13 @@ class TestAuthenticatedProductRoutes:
     )
     def test_anonymous_alpha_routes_are_public(self, path):
         """Alpha routes are intentionally public - no authentication required."""
-        response = self._client().get(path)
+        with patch.object(alpha.alpha_repo, "get_all", return_value=[]), \
+             patch.object(alpha.score_repo, "get_alpha_scores", return_value=[]), \
+             patch.object(alpha.supabase, "table") as table, \
+             patch.object(PerformanceService, "report_performance", return_value={"status": "not_available"}), \
+             patch.object(alpha.perf_repo, "get_latest", return_value=None):
+            table.return_value.select.return_value.order.return_value.limit.return_value.execute.return_value = SimpleNamespace(data=[])
+            response = self._client().get(path)
         assert response.status_code == 200
 
     def test_authenticated_search_reaches_handler(self):
@@ -678,11 +684,9 @@ class TestAlphaPerformanceApi:
 
 class TestDataCoverage:
     def test_metrics_resolves_exchange_suffix(self):
-        metrics.stock_repo.get_by_symbol = MagicMock(
-            return_value={"exchange": "NSE"}
-        )
-
-        assert metrics._resolve_symbol("RELIANCE") == "RELIANCE.NS"
+        with patch.object(metrics.stock_repo, "get_by_symbol_for_top_picks", return_value={"exchange": "NSE"}) as lookup:
+            assert metrics._resolve_symbol("RELIANCE") == "RELIANCE.NS"
+        lookup.assert_called_once_with("RELIANCE")
 
     def test_yahoo_retries_transient_failures_with_a_bound(self):
         service = YahooService()
