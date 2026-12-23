@@ -8,7 +8,7 @@ from app.core.supabase import supabase
 from app.repositories.stock_repository import StockRepository
 from app.services.historical_price_service import HistoricalPriceService
 from app.services.yahoo_egress import create_yahoo_service, EgressLimitError
-from app.services.alpha_close_dates import completed_date_cutoff, session_cutoff_timestamp, inception_timestamp
+from app.services.alpha_close_dates import completed_date_cutoff, session_cutoff_timestamp, inception_timestamp, OFFICIAL_ALPHA_INCEPTION
 from app.repositories.alpha_history_repository import AlphaHistoryRepository
 from app.services.alpha_membership_audit import replay_symbols
 from app.utils.symbol import resolve_yahoo_symbol
@@ -162,6 +162,159 @@ class AlphaPriceService:
                     report["missing"].append(symbol)
         except EgressLimitError:
             report["budget_paused"] = True
+        return report
+
+    def refresh_market_prices(self, market: str):
+        """One scheduled pass: recent closes first, then bounded history."""
+        recent = self.refresh_recent_market(market)
+        recovery = None
+        if not recent["budget_paused"]:
+            recovery = self.refresh_historical_market(market)
+        return recent, recovery
+
+    @staticmethod
+    def _history_period(start: date, cutoff: date):
+        """Use the smallest conservative provider window; never request max."""
+        days = (cutoff - start).days
+        for limit, period in ((25, "1mo"), (80, "3mo"), (170, "6mo"),
+                              (350, "1y"), (700, "2y"), (1750, "5y"), (3500, "10y")):
+            if days <= limit:
+                return period
+        return None
+
+    @staticmethod
+    def required_history_sessions(market, events, sessions):
+        """Return close dates needed by historical membership, not today's holdings.
+
+        A holding enters the close-based basket at the first completed session
+        close after its event. A removed holding still needs its exit-session
+        close for the preceding close-to-close interval. This only plans data
+        acquisition; it does not calculate or publish returns.
+        """
+        parsed = []
+        for event in events:
+            stamp = datetime.fromisoformat(str(event["performed_at"]).replace("Z", "+00:00"))
+            if stamp.tzinfo is None or event.get("action") not in ("ADD", "REMOVE") or not event.get("symbol"):
+                raise ValueError("Invalid Alpha membership event")
+            parsed.append((stamp, int(event.get("id", 0)), event))
+        parsed.sort(key=lambda row: (row[0], row[1]))
+        active, required, pointer = set(), {}, 0
+        for day in sorted(set(sessions)):
+            close = datetime.fromisoformat(session_cutoff_timestamp(market, date.fromisoformat(day)))
+            before = set(active)
+            while pointer < len(parsed) and parsed[pointer][0] <= close:
+                event = parsed[pointer][2]
+                symbol = event["symbol"].upper()
+                if event["action"] == "ADD":
+                    active.add(symbol)
+                else:
+                    active.discard(symbol)
+                pointer += 1
+            for symbol in before | active:
+                required.setdefault(symbol, set()).add(day)
+        return required
+
+    @bounded_yahoo_run
+    def refresh_historical_market(self, market: str, now=None, max_symbols: int = 6):
+        """Resume historical coverage recovery with a capped, rotating batch.
+
+        Existing verified close dates are the progress record. No queue, NAV
+        write, membership change, or invented price is needed.
+        """
+        market = market.upper()
+        now = now or datetime.now(timezone.utc)
+        cutoff = completed_date_cutoff(market, now)
+        start = OFFICIAL_ALPHA_INCEPTION[market]
+        benchmark = BENCHMARKS[market]
+        report = {"market": market, "benchmark_sessions": 0, "latest_session": None,
+                  "covered": [], "missing": {}, "attempted": [], "stored": 0,
+                  "budget_paused": False, "reason": None}
+        period = self._history_period(start, cutoff)
+        if not period or cutoff < start:
+            report["reason"] = "inception_outside_supported_price_window"
+            return report
+        if max_symbols < 1 or max_symbols > 6:
+            raise ValueError("Alpha historical batch must contain 1 to 6 symbols")
+        missing = {}
+        try:
+            # Read only explicitly completed daily bars. Request a longer
+            # benchmark window when its inception coverage is missing.
+            known = self.price_service.verified_close_dates([benchmark], start, cutoff)
+            sessions = known.get(benchmark, set())
+            if (not sessions or date.fromisoformat(min(sessions)) > start + timedelta(days=7)
+                    or date.fromisoformat(max(sessions)) < cutoff - timedelta(days=4)):
+                result = self.yahoo.get_historical_prices(benchmark, period=period, interval="1d")
+                bars = [p for p in self._completed_bars(result, cutoff)
+                        if p["date"] >= start.isoformat()]
+                if not bars:
+                    report["reason"] = "benchmark_history_unavailable"
+                    return report
+                missing_bars = [p for p in bars if p["date"] not in sessions]
+                if missing_bars:
+                    stored = self.price_service.store_prices(benchmark, missing_bars, source="yahoo_alpha_daily")
+                    if stored != len(missing_bars):
+                        report["reason"] = "benchmark_history_write_incomplete"
+                        return report
+                    report["stored"] += stored
+                    sessions |= {p["date"] for p in missing_bars}
+            if (len(sessions) < 2 or date.fromisoformat(min(sessions)) > start + timedelta(days=7)
+                    or date.fromisoformat(max(sessions)) < cutoff - timedelta(days=4)):
+                report["reason"] = "benchmark_history_incomplete"
+                return report
+            report["benchmark_sessions"] = len(sessions)
+            report["latest_session"] = max(sessions)
+            events = AlphaHistoryRepository().get_events_before(
+                market, session_cutoff_timestamp(market, date.fromisoformat(max(sessions))),
+                since=inception_timestamp(market),
+            )
+            required = self.required_history_sessions(market, events, sessions)
+            if not required:
+                report["reason"] = "no_historical_membership"
+                return report
+
+            known = self.price_service.verified_close_dates(sorted(required), start, cutoff)
+            report["covered"] = sorted(symbol for symbol, days in required.items()
+                                       if days <= known.get(symbol, set()))
+            missing = {symbol: days - known.get(symbol, set()) for symbol, days in required.items()
+                       if not days <= known.get(symbol, set())}
+            # Rotate over the full stable universe rather than the failures.
+            # This prevents an unavailable ticker from blocking later symbols.
+            symbols = sorted(required)
+            # Advance one full batch each UTC day, with a half-batch offset
+            # on alternate hours. For a fixed universe this visits every
+            # position even when failures never clear.
+            utc = now.astimezone(timezone.utc)
+            cursor = (utc.date().toordinal() * max_symbols +
+                      (utc.hour % 2) * max(1, max_symbols // 2)) % len(symbols)
+            rotated = symbols[cursor:] + symbols[:cursor]
+            candidates = [symbol for symbol in rotated if symbol in missing][:max_symbols]
+            for symbol in candidates:
+                report["attempted"].append(symbol)
+                try:
+                    window = self._history_period(date.fromisoformat(min(missing[symbol])), cutoff)
+                    if not window:
+                        continue
+                    # Historical NSE constituents may no longer be active in
+                    # the stock catalogue; their recorded market is authoritative.
+                    resolved = resolve_yahoo_symbol(symbol, "NSE") if market == "IN" else symbol
+                    result = self.yahoo.get_historical_prices(resolved, period=window, interval="1d")
+                    prices = [p for p in self._completed_bars(result, cutoff)
+                              if p["date"] in missing[symbol]]
+                    if prices:
+                        stored = self.price_service.store_prices(symbol, prices, source="yahoo_alpha_daily")
+                        if stored == len(prices):
+                            report["stored"] += stored
+                            missing[symbol] -= {p["date"] for p in prices}
+                            if not missing[symbol]:
+                                report["covered"].append(symbol)
+                except EgressLimitError:
+                    raise
+                except Exception:
+                    logger.exception("Historical Alpha acquisition failed for %s", symbol)
+        except EgressLimitError:
+            report["budget_paused"] = True
+        report["missing"] = {symbol: len(days) for symbol, days in missing.items() if days}
+        report["covered"] = sorted(set(report["covered"]))
         return report
 
     def _resolve_symbol(self, symbol: str) -> str:

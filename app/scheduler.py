@@ -216,8 +216,10 @@ def automation_status():
 
 def refresh_alpha_prices(market: str):
 	try:
-		report = AlphaPriceService().refresh_recent_market(market)
+		report, recovery = AlphaPriceService().refresh_market_prices(market)
 		logger.info("Alpha close prices %s: %s", market, report)
+		if recovery is not None:
+			logger.info("Alpha historical coverage %s: %s", market, recovery)
 	except Exception:
 		logger.exception("Alpha close-price refresh failed for %s", market)
 
