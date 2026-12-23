@@ -7,6 +7,7 @@ import yfinance as yf
 from curl_cffi.requests import Session
 
 from app.services.yahoo_run_scope import bounded_yahoo_run
+from app.services.egress_errors import EgressLimitError
 from app.models import (
     FinancialHistoryAnnualItem,
     FinancialHistoryResponse,
@@ -220,7 +221,7 @@ class YahooService:
                 include_cultural_assets=False,
             )
         except Exception as exc:
-            if type(exc).__name__ == "EgressLimitError":
+            if isinstance(exc, EgressLimitError):
                 raise
             raise MarketDataUnavailableError("Unable to search Yahoo Finance right now.") from exc
 
@@ -273,7 +274,7 @@ class YahooService:
                 )
             )
         except Exception as exc:
-            if type(exc).__name__ == "EgressLimitError":
+            if isinstance(exc, EgressLimitError):
                 raise
             if self._looks_like_missing_symbol_error(exc):
                 raise SymbolNotFoundError(normalized_symbol) from exc
@@ -600,7 +601,7 @@ class YahooService:
             print("=" * 80)
         except Exception as exc:
             # Preserve EgressLimitError distinctly (do not mask as MarketDataUnavailableError)
-            if type(exc).__name__ == "EgressLimitError":
+            if isinstance(exc, EgressLimitError):
                 raise
 
             self._circuit_breaker.record_failure()
@@ -634,7 +635,7 @@ class YahooService:
                 lambda: getattr(ticker, attribute_name)
             )
         except Exception as exc:
-            if type(exc).__name__ == "EgressLimitError":
+            if isinstance(exc, EgressLimitError):
                 raise
             if raise_on_error:
                 statement_name = attribute_name.replace("_", " ")
@@ -703,7 +704,7 @@ class YahooService:
                 return operation()
             except Exception as exc:
                 if (
-                    type(exc).__name__ == "EgressLimitError"
+                    isinstance(exc, EgressLimitError)
                     or attempt >= self._MAX_TRANSIENT_RETRIES
                     or not self._is_transient_provider_error(exc)
                 ):
@@ -784,7 +785,7 @@ class YahooService:
         try:
             raw_fast_info = ticker.fast_info
         except Exception as exc:
-            if type(exc).__name__ == "EgressLimitError":
+            if isinstance(exc, EgressLimitError):
                 raise
             return fast_info
 
@@ -792,7 +793,7 @@ class YahooService:
             try:
                 fast_info[key] = raw_fast_info.get(key)
             except Exception as exc:
-                if type(exc).__name__ == "EgressLimitError":
+                if isinstance(exc, EgressLimitError):
                     raise
                 continue
 
