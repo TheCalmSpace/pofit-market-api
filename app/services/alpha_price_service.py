@@ -10,6 +10,7 @@ from app.services.historical_price_service import HistoricalPriceService
 from app.services.yahoo_egress import create_yahoo_service, EgressLimitError
 from app.services.alpha_close_dates import completed_date_cutoff, session_cutoff_timestamp
 from app.repositories.alpha_history_repository import AlphaHistoryRepository
+from app.services.alpha_membership_audit import replay_symbols
 from app.utils.symbol import resolve_yahoo_symbol
 
 logger = logging.getLogger(__name__)
@@ -126,15 +127,7 @@ class AlphaPriceService:
             prior = AlphaHistoryRepository().get_events_before(
                 market, session_cutoff_timestamp(market, date.fromisoformat(previous))
             )
-            active = set()
-            for event in prior:
-                symbol = (event.get("symbol") or "").upper()
-                if not symbol:
-                    continue
-                if event.get("action") == "ADD":
-                    active.add(symbol)
-                elif event.get("action") == "REMOVE":
-                    active.discard(symbol)
+            active = replay_symbols(prior)
             symbols = sorted(symbols | active)
             if not symbols:
                 report["missing"].append("no_holdings")

@@ -197,3 +197,10 @@ record was available. A genuine numeric zero is counted as an input.
 Clients should present missing inputs as unavailable, not as evidence of
 zero business growth. No historical score or ranking is recomputed by this
 metadata change.
+
+Before a coordinated-mode rebalance, replay the event history and compare it
+with the current holdings. An inconsistent history pauses membership changes
+without suppressing score refresh or daily price acquisition. The health
+report identifies history-only and portfolio-only symbols. Never manufacture
+missing historical REMOVE/ADD events or publish a retrospective NAV from an
+unverified portfolio ledger.

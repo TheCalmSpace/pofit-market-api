@@ -88,6 +88,9 @@ def generate_india():
 
 	try:
 		if result and (not coordinated_automation() or len(result) >= 15):
+			if coordinated_automation() and not alpha_service.audit_membership("IN")["consistent"]:
+				logger.error("Alpha IN membership audit failed; holding changes paused")
+				return
 			count = alpha_service.reconcile_market("IN")
 			print(f"Alpha portfolio updated; holdings={count} (IN)")
 		else:
@@ -122,6 +125,9 @@ def generate_usa():
 
 	try:
 		if result and (not coordinated_automation() or len(result) >= 15):
+			if coordinated_automation() and not alpha_service.audit_membership("US")["consistent"]:
+				logger.error("Alpha US membership audit failed; holding changes paused")
+				return
 			count = alpha_service.reconcile_market("US")
 			print(f"Alpha portfolio updated; holdings={count} (US)")
 		else:

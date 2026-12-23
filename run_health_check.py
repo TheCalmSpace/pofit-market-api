@@ -9,6 +9,8 @@ load_dotenv()
 
 from app.core.supabase import supabase
 from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
+from app.repositories.alpha_history_repository import AlphaHistoryRepository
+from app.services.alpha_membership_audit import membership_audit
 from app.repositories.portfolio_performance_repository import PortfolioPerformanceRepository
 from app.repositories.stock_data_repository import StockDataRepository
 from app.services.alpha_score_view import with_latest_scores
@@ -43,11 +45,13 @@ def alpha_status(market):
     rows = StockDataRepository().get_alpha_scores([r["symbol"] for r in holdings])
     view = with_latest_scores(holdings, rows)
     latest = PortfolioPerformanceRepository().get_latest(market) or {}
+    events = AlphaHistoryRepository().get_events_before(market, datetime.now(timezone.utc).isoformat())
     return {"holdings": len(holdings),
             "score_fresh": sum(r["score_status"] == "fresh" for r in view),
             "score_stale": sum(r["score_status"] == "stale" for r in view),
             "score_unverified": sum(r["score_status"] == "unverified" for r in view),
             "last_stored_nav_date": latest.get("date"),
+            "membership_audit": membership_audit(holdings, events),
             "nav_accuracy_verified": False}
 
 

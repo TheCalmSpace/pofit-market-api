@@ -138,3 +138,22 @@ def test_growth_coverage_distinguishes_missing_and_real_zero():
     assert result == {"growth_input_status": "partial", "growth_input_count": 1}
     assert growth_coverage({"growth": {"revenue_cagr_3y": 0, "eps_cagr_3y": -2,
         "free_cash_flow_cagr_3y": 3}})["growth_input_status"] == "available"
+
+
+def test_membership_replay_detects_orphan_events_and_duplicate_holdings():
+    from app.services.alpha_membership_audit import membership_audit
+    events = [{"symbol": "A", "action": "ADD"}, {"symbol": "OLD", "action": "ADD"},
+              {"symbol": "B", "action": "ADD"}, {"symbol": "B", "action": "REMOVE"}]
+    result = membership_audit([{"symbol": "A"}], events)
+    assert not result["consistent"] and result["history_only"] == ["OLD"]
+    assert not membership_audit([{"symbol": "A"}, {"symbol": "A"}], events[:1])["consistent"]
+
+
+def test_coordinated_rank_pauses_rebalance_on_inconsistent_event_history():
+    from app import scheduler
+    with patch.object(scheduler, "coordinated_automation", return_value=True), patch.object(scheduler, "DailyTopPicksService") as daily, patch.object(scheduler, "AlphaPortfolioService") as alpha, patch.object(scheduler, "PerformanceService") as perf:
+        daily.return_value.generate_country.return_value = [{"symbol": str(i)} for i in range(15)]
+        alpha.return_value.audit_membership.return_value = {"consistent": False}
+        generate_india()
+        alpha.return_value.reconcile_market.assert_not_called()
+        perf.assert_not_called()
