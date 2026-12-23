@@ -97,69 +97,33 @@ class MetricsService:
         Calculate growth metrics from historical financial statements.
         """
 
-        annual = history.annual
-
-        if len(annual) < 2:
+        # A missing fiscal year must not silently turn a two-year return into
+        # a one-year CAGR. Match exact year endpoints, independent of ordering.
+        by_year = {}
+        for item in history.annual:
+            # A duplicate year is ambiguous, rather than a basis for picking
+            # an arbitrary fiscal-period value.
+            by_year[item.year] = None if item.year in by_year else item
+        if len(by_year) < 2:
+            return GrowthMetrics()
+        latest_year = max(by_year)
+        if by_year[latest_year] is None:
             return GrowthMetrics()
 
-        revenues = [item.revenue for item in annual]
-        eps_values = [item.eps for item in annual]
-        fcf_values = [item.free_cash_flow for item in annual]
-
-        revenue_cagr_1y = None
-        revenue_cagr_3y = None
-        revenue_cagr_5y = None
-
-        eps_cagr_3y = None
-        free_cash_flow_cagr_3y = None
-
-        # Revenue CAGR
-
-        if len(revenues) >= 2:
-            revenue_cagr_1y = calculate_cagr(
-                revenues[1],
-                revenues[0],
-                1,
-            )
-
-        if len(revenues) >= 4:
-            revenue_cagr_3y = calculate_cagr(
-                revenues[3],
-                revenues[0],
-                3,
-            )
-
-        if len(revenues) >= 6:
-            revenue_cagr_5y = calculate_cagr(
-                revenues[5],
-                revenues[0],
-                5,
-            )
-
-        # EPS CAGR
-
-        if len(eps_values) >= 4:
-            eps_cagr_3y = calculate_cagr(
-                eps_values[3],
-                eps_values[0],
-                3,
-            )
-
-        # Free Cash Flow CAGR
-
-        if len(fcf_values) >= 4:
-            free_cash_flow_cagr_3y = calculate_cagr(
-                fcf_values[3],
-                fcf_values[0],
-                3,
+        def cagr(field: str, years: int):
+            previous = by_year.get(latest_year - years)
+            if previous is None:
+                return None
+            return calculate_cagr(
+                getattr(previous, field), getattr(by_year[latest_year], field), years
             )
 
         return GrowthMetrics(
-            revenue_cagr_1y=revenue_cagr_1y,
-            revenue_cagr_3y=revenue_cagr_3y,
-            revenue_cagr_5y=revenue_cagr_5y,
-            eps_cagr_3y=eps_cagr_3y,
-            free_cash_flow_cagr_3y=free_cash_flow_cagr_3y,
+            revenue_cagr_1y=cagr("revenue", 1),
+            revenue_cagr_3y=cagr("revenue", 3),
+            revenue_cagr_5y=cagr("revenue", 5),
+            eps_cagr_3y=cagr("eps", 3),
+            free_cash_flow_cagr_3y=cagr("free_cash_flow", 3),
         )
 
     @staticmethod
