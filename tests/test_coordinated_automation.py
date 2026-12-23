@@ -27,6 +27,11 @@ def test_coordinated_scheduler_does_not_register_duplicate_ingestion():
         scheduler.start_scheduler()
     ids = {call.kwargs["id"] for call in fake.add_job.call_args_list}
     assert ids == {"score_refresh", "alpha_prices_in", "alpha_prices_us", "india_top_picks", "usa_top_picks"}
+    jobs = {call.kwargs["id"]: call.kwargs for call in fake.add_job.call_args_list}
+    assert jobs["score_refresh"]["next_run_time"] < jobs["alpha_prices_in"]["next_run_time"]
+    assert jobs["alpha_prices_in"]["next_run_time"] < jobs["alpha_prices_us"]["next_run_time"]
+    assert jobs["alpha_prices_in"]["max_instances"] == 1
+    assert jobs["alpha_prices_us"]["max_instances"] == 1
 
 
 def test_coordinated_ranking_does_not_publish_legacy_nav():
@@ -60,6 +65,9 @@ def test_alpha_close_job_includes_removed_holdings_and_excludes_open_session():
         db.table.return_value.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[{"symbol": "NEW"}])
         history.return_value.get_events_before.return_value = [{"symbol": "OLD", "action": "ADD"}]
         report = svc.refresh_recent_market("IN", datetime(2026, 12, 23, 9, tzinfo=timezone.utc))
+    history.return_value.get_events_before.assert_called_once_with(
+        "IN", "2026-12-21T15:30:00+05:30", since="2026-09-12T00:00:00+05:30"
+    )
     assert report["session"] == "2026-12-22"
     assert report["previous_session"] == "2026-12-21"
     assert set(report["covered"]) == {"^NSEI", "NEW", "OLD"}

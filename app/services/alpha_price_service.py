@@ -8,7 +8,7 @@ from app.core.supabase import supabase
 from app.repositories.stock_repository import StockRepository
 from app.services.historical_price_service import HistoricalPriceService
 from app.services.yahoo_egress import create_yahoo_service, EgressLimitError
-from app.services.alpha_close_dates import completed_date_cutoff, session_cutoff_timestamp
+from app.services.alpha_close_dates import completed_date_cutoff, session_cutoff_timestamp, inception_timestamp
 from app.repositories.alpha_history_repository import AlphaHistoryRepository
 from app.services.alpha_membership_audit import replay_symbols
 from app.utils.symbol import resolve_yahoo_symbol
@@ -125,7 +125,8 @@ class AlphaPriceService:
             # Include previously active holdings even when removed in today's
             # rebalance. This is acquisition coverage, not a return calculation.
             prior = AlphaHistoryRepository().get_events_before(
-                market, session_cutoff_timestamp(market, date.fromisoformat(previous))
+                market, session_cutoff_timestamp(market, date.fromisoformat(previous)),
+                since=inception_timestamp(market),
             )
             active = replay_symbols(prior)
             symbols = sorted(symbols | active)

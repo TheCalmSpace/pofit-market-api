@@ -1,6 +1,9 @@
 """Completed-session cutoffs; benchmark bars determine actual trading dates."""
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
+
+# Official reporting boundary, distinct from experimental pre-launch events.
+OFFICIAL_ALPHA_INCEPTION = {"IN": date(2026, 9, 12), "US": date(2026, 9, 12)}
 
 MARKET_CLOSE = {
     "IN": ("Asia/Kolkata", time(16, 30)),
@@ -22,3 +25,9 @@ def completed_date_cutoff(market: str, now: datetime):
     zone, cutoff = MARKET_CLOSE[market]
     local = now.astimezone(ZoneInfo(zone))
     return local.date() if local.time() >= cutoff else local.date() - timedelta(days=1)
+
+
+def inception_timestamp(market: str) -> str:
+    """Beginning of the official inception day in the market's timezone."""
+    zone, _ = MARKET_CLOSE[market]
+    return datetime.combine(OFFICIAL_ALPHA_INCEPTION[market], time.min, tzinfo=ZoneInfo(zone)).isoformat()

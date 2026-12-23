@@ -238,10 +238,11 @@ def start_scheduler():
 			coalesce=True, max_instances=1, misfire_grace_time=900)
 		# Refresh completed sessions, not intraday quotes. The service checks
 		# market-local dates and actual benchmark bars.
-		for market, hour, minute in (("IN", "19,20", 30), ("US", "7,8", 30)):
+		for market, hour, minute, startup_delay in (("IN", "19,20", 30, 8), ("US", "7,8", 30, 15)):
 			scheduler.add_job(refresh_alpha_prices, trigger="cron", hour=hour,
 				minute=minute, args=[market], id=f"alpha_prices_{market.lower()}",
 				replace_existing=True, coalesce=True, max_instances=1,
+				next_run_time=datetime.now(ZoneInfo("Asia/Kolkata")) + timedelta(minutes=startup_delay),
 				misfire_grace_time=1800)
 	else:
 		scheduler.add_job(
