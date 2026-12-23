@@ -262,11 +262,16 @@ class MarketDataService:
             and history.data_status == "available"
         )
 
-        if not required_financial_data_available:
-            cached = self.stock_data_repo.get(symbol) or {}
-            if isinstance(cached.get("score_json"), dict) and cached["score_json"].get("overall_score") is not None:
-                # Leave the previous score and its inputs intact. The worker
-                # sees an unsuccessful refresh, not a newly calculated score.
+        cached = self.stock_data_repo.get(symbol)
+        cached = cached if isinstance(cached, dict) else {}
+        old_score = cached.get("score_json")
+        if isinstance(old_score, dict) and old_score.get("overall_score") is not None:
+            if (
+                not required_financial_data_available
+                or self._loses_growth_history(cached.get("financial_history_json"), to_dict(history))
+            ):
+                # Do not publish a lower-coverage acquisition as a fresh
+                # score. Keep the verified inputs and calculation intact.
                 return {**cached, "refresh_status": "incomplete"}
 
         metrics = None
@@ -299,6 +304,41 @@ class MarketDataService:
         )
 
         return payload
+
+    @staticmethod
+    def _loses_growth_history(previous: Any, current: Any) -> bool:
+        """Detect provider coverage regressions, not legitimate lower growth."""
+        def annual_rows(payload: Any) -> Dict[int, Dict[str, Any]]:
+            if not isinstance(payload, dict):
+                return {}
+            return {
+                row["year"]: row for row in payload.get("annual", []) or []
+                if isinstance(row, dict) and isinstance(row.get("year"), int)
+            }
+
+        def reported(value: Any) -> bool:
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+        old, new = annual_rows(previous), annual_rows(current)
+        if not old:
+            return False
+        if not new or max(new) < max(old):
+            return True
+        newest = max(new)
+        oldest = max(min(new), newest - 5)
+        for year, row in old.items():
+            # A provider's rolling history may legitimately drop older years,
+            # but it must not lose already reported values within its window.
+            if oldest <= year <= newest:
+                for field in ("revenue", "eps", "free_cash_flow"):
+                    if reported(row.get(field)) and not reported(new.get(year, {}).get(field)):
+                        return True
+        # A new fiscal-year column can arrive before its statements are complete.
+        if newest > max(old):
+            for field in ("revenue", "eps", "free_cash_flow"):
+                if reported(old[max(old)].get(field)) and not reported(new[newest].get(field)):
+                    return True
+        return False
 
     def _is_cache_valid(
         self,
