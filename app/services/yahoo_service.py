@@ -95,7 +95,7 @@ class YahooService:
         "1mo",
         "3mo",
     }
-    _REVENUE_ROWS = ("Total Revenue", "TotalRevenue")
+    _REVENUE_ROWS = ("Total Revenue", "TotalRevenue", "Revenue", "Revenues")
     _GROSS_PROFIT_ROWS = ("Gross Profit", "GrossProfit")
     _EBITDA_ROWS = ("EBITDA", "Normalized EBITDA")
     _OPERATING_INCOME_ROWS = ("Operating Income", "OperatingIncome")
@@ -128,7 +128,8 @@ class YahooService:
         "Total Equity Gross Minority Interest",
         "Total Stockholder Equity",
     )
-    _EPS_ROWS = ("Diluted EPS", "Basic EPS", "DilutedEPS", "BasicEPS")
+    _EPS_ROWS = ("Diluted EPS", "DilutedEPS", "Diluted Earnings Per Share",
+                 "Basic EPS", "BasicEPS", "Basic Earnings Per Share")
 
     def __init__(self, session: Optional[Session] = None, historical_session: Optional[Session] = None) -> None:
         # `session` is used for all yf.Ticker calls (quote, financials, history).
@@ -500,11 +501,7 @@ class YahooService:
             annual_items.append(
                 FinancialHistoryAnnualItem(
                     year=year,
-                    revenue=self._get_statement_value_by_year(
-                        income_statement,
-                        year,
-                        *self._REVENUE_ROWS,
-                    ),
+                    revenue=self._get_annual_revenue(income_statement, year),
                     gross_profit=self._get_statement_value_by_year(
                         income_statement,
                         year,
@@ -560,11 +557,7 @@ class YahooService:
                         year,
                         *self._SHAREHOLDERS_EQUITY_ROWS,
                     ),
-                    eps=self._get_statement_value_by_year(
-                        income_statement,
-                        year,
-                        *self._EPS_ROWS,
-                    ),
+                    eps=self._get_annual_eps(income_statement, year),
                 )
             )
 
@@ -673,6 +666,54 @@ class YahooService:
             row_names=row_names,
         )
 
+    def _annual_component_pair(self, statement: Any, year: int,
+                               first_rows: Sequence[str], second_rows: Sequence[str]):
+        """Only combine reported components from the same fiscal-period column."""
+        columns = self._get_statement_columns(statement)
+        for column in columns:
+            if self._column_to_year(column) != year:
+                continue
+            # A duplicate date cannot identify a unique reporting period.
+            if columns.count(column) != 1:
+                continue
+            first = self._get_statement_value_for_columns(statement, [column], first_rows)
+            second = self._get_statement_value_for_columns(statement, [column], second_rows)
+            if first is not None and second is not None:
+                yield first, second
+
+    def _get_annual_revenue(self, statement: Any, year: int) -> Optional[float]:
+        reported = self._get_statement_value_by_year(statement, year, *self._REVENUE_ROWS)
+        if reported is not None:
+            return reported
+        # Gross profit = revenue minus cost of revenue. Do not use operating
+        # revenue or the current TTM figure for a historical fiscal period.
+        for gross, cost in self._annual_component_pair(
+            statement, year, self._GROSS_PROFIT_ROWS, ("Cost Of Revenue",)
+        ):
+            revenue = gross + cost
+            if cost >= 0 and revenue >= 0 and math.isfinite(revenue):
+                return revenue
+        return None
+
+    def _get_annual_eps(self, statement: Any, year: int) -> Optional[float]:
+        reported = self._get_statement_value_by_year(statement, year, *self._EPS_ROWS)
+        if reported is not None:
+            return reported
+        # Use the corresponding reported common-share earnings and weighted
+        # average share count only. Generic net income, current shares and
+        # forward EPS are not interchangeable with these fiscal-period inputs.
+        pairs = (
+            (("Diluted NI Availto Com Stockholders", "Diluted NI Available To Common Stockholders"),
+             ("Diluted Average Shares",)),
+            (("Basic NI Availto Com Stockholders", "Basic NI Available To Common Stockholders"),
+             ("Basic Average Shares",)),
+        )
+        for income_rows, share_rows in pairs:
+            for income, shares in self._annual_component_pair(statement, year, income_rows, share_rows):
+                if shares > 0 and math.isfinite(income / shares):
+                    return income / shares
+        return None
+
     def _get_statement_value_for_columns(
         self,
         statement: Any,
@@ -683,12 +724,13 @@ class YahooService:
             return None
 
         for row_name in row_names:
-            if not self._statement_has_row(statement=statement, row_name=row_name):
+            resolved = self._resolve_statement_row(statement, row_name)
+            if resolved is None:
                 continue
 
             for column in columns:
                 try:
-                    raw_value = statement.loc[row_name, column]
+                    raw_value = statement.loc[resolved, column]
                 except Exception:
                     continue
 
@@ -764,11 +806,28 @@ class YahooService:
             return []
 
     @staticmethod
-    def _statement_has_row(statement: Any, row_name: str) -> bool:
+    def _resolve_statement_row(statement: Any, row_name: str) -> Optional[str]:
+        """Prefer the exact row; accept a unique spelling/spacing variant."""
+        def normalized(value: str) -> str:
+            return "".join(char for char in value.casefold() if char.isalnum())
+
         try:
-            return row_name in statement.index
+            rows = list(statement.index)
+            if rows.count(row_name) == 1:
+                return row_name
+            if rows.count(row_name) > 1:
+                return None
+            matches = [
+                row for row in rows
+                if isinstance(row, str) and normalized(row) == normalized(row_name)
+            ]
+            return matches[0] if len(matches) == 1 else None
         except Exception:
-            return False
+            return None
+
+    @staticmethod
+    def _statement_has_row(statement: Any, row_name: str) -> bool:
+        return YahooService._resolve_statement_row(statement, row_name) is not None
 
     def _get_fast_info(self, ticker: Any) -> Dict[str, Any]:
         keys = (
