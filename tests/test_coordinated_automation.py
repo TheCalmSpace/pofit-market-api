@@ -157,3 +157,67 @@ def test_coordinated_rank_pauses_rebalance_on_inconsistent_event_history():
         generate_india()
         alpha.return_value.reconcile_market.assert_not_called()
         perf.assert_not_called()
+
+
+def test_default_owner_is_oracle_and_legacy_is_explicit(monkeypatch):
+    from app.services.automation_mode import coordinated_automation
+    monkeypatch.delenv("POFIT_AUTOMATION_OWNER", raising=False)
+    assert coordinated_automation()
+    monkeypatch.setenv("POFIT_AUTOMATION_OWNER", "legacy")
+    assert not coordinated_automation()
+
+
+def test_scheduled_actions_fallback_only_skips_for_recent_healthy_oracle(monkeypatch):
+    from app.services.automation_mode import oracle_score_worker_is_active
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    monkeypatch.setenv("POFIT_AUTOMATION_OWNER", "oracle")
+    with patch("app.services.automation_mode.requests.get") as get:
+        heartbeat = {
+            "owner": "oracle", "scheduler_running": True,
+            "score_job_registered": True, "score_run_status": "progress",
+            "score_run_at": datetime.now(timezone.utc).isoformat(),
+        }
+        get.return_value.json.return_value = heartbeat
+        assert oracle_score_worker_is_active()
+        heartbeat["score_run_status"] = "failed"
+        assert not oracle_score_worker_is_active()
+        heartbeat["score_run_status"] = "progress"
+        heartbeat["score_run_at"] = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
+        assert not oracle_score_worker_is_active()
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+        get.reset_mock()
+        assert not oracle_score_worker_is_active()
+        get.assert_not_called()
+
+
+def test_automation_heartbeat_is_read_only(monkeypatch):
+    from app import scheduler
+    monkeypatch.setenv("POFIT_AUTOMATION_OWNER", "oracle")
+    stamp = datetime.now(timezone.utc).isoformat()
+    with patch.object(scheduler, "scheduler") as sched, patch.object(
+        scheduler, "_score_heartbeat", {"score_run_at": stamp, "score_run_status": "progress"}
+    ):
+        sched.running = True
+        sched.get_job.return_value = object()
+        report = scheduler.automation_status()
+    assert report == {"owner": "oracle", "scheduler_running": True,
+                      "score_job_registered": True, "score_run_at": stamp,
+                      "score_run_status": "progress"}
+
+
+def test_coordinated_mode_does_not_publish_unverified_nav(monkeypatch):
+    from app.routers import alpha
+    monkeypatch.setenv("POFIT_AUTOMATION_OWNER", "oracle")
+    with patch.object(alpha, "perf_repo") as repo:
+        repo.get_latest.return_value = {"portfolio_nav": 107, "benchmark_nav": 110,
+                                        "date": "2026-12-23"}
+        result = alpha.performance("IN")
+        assert result["status"] == "not_available"
+        assert result["alpha"] is None
+        assert result["portfolio_nav"] is None
+        assert result["benchmark_nav"] is None
+        assert result["portfolio_return"] is None
+    report = alpha.alpha_performance_report("US", "since-inception")
+    assert report["status"] == "not_available"
+    assert report["excess_return"] is None
