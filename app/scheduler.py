@@ -1,6 +1,6 @@
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -234,6 +234,7 @@ def start_scheduler():
 		# No old NSE-only, full-research ingestion competes with that queue.
 		scheduler.add_job(refresh_scores, trigger="cron", hour="1,5,9,13,17,21",
 			minute=15, id="score_refresh", replace_existing=True,
+			next_run_time=datetime.now(ZoneInfo("Asia/Kolkata")) + timedelta(minutes=2),
 			coalesce=True, max_instances=1, misfire_grace_time=900)
 		# Refresh completed sessions, not intraday quotes. The service checks
 		# market-local dates and actual benchmark bars.
