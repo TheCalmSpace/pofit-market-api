@@ -101,16 +101,17 @@ def test_missing_symbol_does_not_block_other_constituents():
     assert set(result["attempted"]) == {"A", "B"}
 
 
-def test_scheduled_alpha_close_runs_historical_recovery_only_when_budget_allows():
-    from app import scheduler
-    with patch.object(scheduler, "AlphaPriceService") as service:
-        service.return_value.refresh_recent_market.return_value = {"budget_paused": False}
-        scheduler.refresh_alpha_prices("IN")
-        service.return_value.refresh_historical_market.assert_called_once_with("IN")
-        service.return_value.refresh_historical_market.reset_mock()
-        service.return_value.refresh_recent_market.return_value = {"budget_paused": True}
-        scheduler.refresh_alpha_prices("US")
-        service.return_value.refresh_historical_market.assert_not_called()
+def test_alpha_price_pass_runs_historical_recovery_only_when_budget_allows():
+    service = make_service()
+    service.refresh_recent_market = MagicMock(return_value={"budget_paused": False})
+    service.refresh_historical_market = MagicMock(return_value={"missing": {}})
+    assert service.refresh_market_prices("IN") == ({"budget_paused": False}, {"missing": {}})
+    service.refresh_historical_market.assert_called_once_with("IN")
+    service.refresh_historical_market.reset_mock()
+    service.refresh_recent_market.return_value = {"budget_paused": True}
+    assert service.refresh_market_prices("US") == ({"budget_paused": True}, None)
+    service.refresh_historical_market.assert_not_called()
+
 
 def test_unverified_history_ingestion_cannot_overwrite_verified_alpha_close():
     from app.services.historical_price_service import HistoricalPriceService
