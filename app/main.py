@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.models import HealthResponse
@@ -20,7 +20,7 @@ from app.routers import (
     subscription,
 )
 
-from app.scheduler import start_scheduler, shutdown_scheduler
+from app.scheduler import start_scheduler, shutdown_scheduler, automation_status
 
 
 API_VERSION = "1.0.0"
@@ -113,6 +113,11 @@ def create_app() -> FastAPI:
             status="POFIT Market API is running",
             version=API_VERSION,
         )
+
+    @application.get("/health/automation", tags=["Health"])
+    def automation_health(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return automation_status()
 
     return application
 
