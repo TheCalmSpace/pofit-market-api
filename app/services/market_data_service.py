@@ -1,18 +1,19 @@
 from datetime import datetime, timedelta
+import math
 from typing import Any, Dict, Optional
 
-from app.core.supabase import supabase
 from app.repositories.stock_repository import StockRepository
 from app.repositories.stock_data_repository import StockDataRepository
 
 from app.services.yahoo_service import YahooService, SymbolNotFoundError
-from app.services.yahoo_egress import create_yahoo_service
+from app.services.yahoo_egress import create_yahoo_service, EgressLimitError
 from app.services.metrics_service import MetricsService
 from app.services.score_service import ScoreService
 from app.services.explanation_service import ExplanationService
 from app.services.eligibility_service import EligibilityService
 
 from app.utils.model_utils import to_dict
+from app.utils.market_timestamp import parse_market_timestamp
 from app.utils.symbol import BENCHMARK_SYMBOLS
 
 
@@ -126,30 +127,51 @@ class MarketDataService:
         if current_price is None:
             raise SymbolNotFoundError(symbol)
 
-        # Build minimal quote
-        quote_data = {
-            "symbol": symbol,
-            "current_price": current_price,
-            "previous_close": previous_close,
-            "market_timestamp": str(market_timestamp) if market_timestamp else None,
-        }
+        # A price-only refresh must never replace the whole research record or
+        # advance its financial freshness timestamp.
+        try:
+            price = float(current_price)
+        except (TypeError, ValueError):
+            raise SymbolNotFoundError(symbol)
+        if not math.isfinite(price) or price <= 0:
+            raise SymbolNotFoundError(symbol)
 
-        # Preserve whatever the previous full refresh stored
-        stored = self._stored_payload(symbol)
-        stored_price = stored.get("quote_json", {}).get("current_price") if stored else None
+        stored = self.stock_data_repo.get_quote_data(symbol) or {}
+        previous_quote = stored.get("quote_json") or {}
+        quote_data = dict(previous_quote)
+        quote_data.setdefault("symbol", yahoo_symbol)
+        quote_data.setdefault("company_name", stock.get("company_name") or symbol)
+        quote_data["current_price"] = price
+        if previous_close is not None:
+            try:
+                close = float(previous_close)
+                if math.isfinite(close) and close > 0:
+                    quote_data["previous_close"] = close
+            except (TypeError, ValueError):
+                pass
+        timestamp = parse_market_timestamp(market_timestamp)
+        if timestamp is None:
+            try:
+                metadata = ticker.get_history_metadata()
+                # The timestamp must belong to the price we are storing.
+                if isinstance(metadata, dict) and metadata.get("regularMarketPrice") is not None:
+                    if math.isclose(float(metadata["regularMarketPrice"]), price, rel_tol=1e-9):
+                        timestamp = parse_market_timestamp(metadata.get("regularMarketTime"))
+            except EgressLimitError:
+                raise
+            except (AttributeError, TypeError, ValueError, KeyError):
+                pass
+        old_timestamp = parse_market_timestamp(previous_quote.get("market_timestamp"))
+        if old_timestamp is not None and (timestamp is None or timestamp < old_timestamp):
+            return {"quote_json": previous_quote}
+        # Unknown provider time is not the time the HTTP request happened.
+        quote_data["market_timestamp"] = (
+            timestamp.isoformat() if timestamp else None
+        )
 
-        print(f"REFRESH {symbol}: stored_price={stored_price}, retrieved_price={current_price}, market_timestamp={market_timestamp}")
-
-        payload = {
-            **stored,
-            "quote_json": quote_data,
-            "updated_at": datetime.utcnow().isoformat(),
-        }
-        if "score_calculated_at" in stored:
-            payload["score_calculated_at"] = stored["score_calculated_at"]
-
-        self.stock_data_repo.save(symbol, payload)
-
+        payload = {"quote_json": quote_data}
+        if quote_data != previous_quote:
+            self.stock_data_repo.save(symbol, payload)
         return payload
 
     def refresh_benchmark_quote(self, symbol: str) -> Dict[str, Any]:
@@ -193,27 +215,6 @@ class MarketDataService:
         self.stock_data_repo.save(symbol, payload)
 
         return payload
-
-    def _stored_payload(self, symbol: str) -> Dict[str, Any]:
-        """Return the currently stored JSON columns for a symbol."""
-
-        result = (
-            supabase.table("stock_data")
-            .select(
-                "profile_json, quote_json, income_json, balance_json, "
-                "cashflow_json, metrics_json, ratios_json, score_json, "
-                "cache_status, eligibility_json, explanation_json, "
-                "financial_history_json, financials_json"
-            )
-            .eq("symbol", symbol.upper())
-            .limit(1)
-            .execute()
-        )
-
-        if not result.data:
-            return {}
-
-        return dict(result.data[0])
 
     def refresh_stock(
         self,
@@ -260,6 +261,13 @@ class MarketDataService:
             financials.data_status == "available"
             and history.data_status == "available"
         )
+
+        if not required_financial_data_available:
+            cached = self.stock_data_repo.get(symbol) or {}
+            if isinstance(cached.get("score_json"), dict) and cached["score_json"].get("overall_score") is not None:
+                # Leave the previous score and its inputs intact. The worker
+                # sees an unsuccessful refresh, not a newly calculated score.
+                return {**cached, "refresh_status": "incomplete"}
 
         metrics = None
         score = None

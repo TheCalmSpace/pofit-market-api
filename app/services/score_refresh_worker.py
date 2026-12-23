@@ -2,12 +2,13 @@ import logging
 import os
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from app.core.supabase import supabase
 from app.services.market_data_service import MarketDataService
-from app.services.yahoo_egress import get_shared_budget, EgressLimitError
-from app.services.yahoo_service import MarketDataUnavailableError
+from app.services.yahoo_egress import EgressLimitError
+from app.services.yahoo_service import SymbolNotFoundError
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,8 @@ class ScoreRefreshWorker:
     def __init__(self) -> None:
         self.market_service = MarketDataService()
         self.use_queue = _queue_table_exists()
+        self.worker_id = str(uuid4())
+        self._attempts = {}
 
     def recover_abandoned_locks(self) -> int:
         if not self.use_queue:
@@ -60,15 +63,17 @@ class ScoreRefreshWorker:
         cutoff = datetime.now(timezone.utc).isoformat()
         r = (
             supabase.table("score_refresh_queue")
-            .select("symbol")
-            .in_("status", ["pending", "failed"])
+            .select("symbol, attempts")
+            .in_("status", ["pending", "failed", "completed"])
             .or_(f"next_retry_at.is.null,next_retry_at.lte.{cutoff}")
+            .order("next_retry_at", nullsfirst=True)
             .order("priority")
             .order("created_at")
             .limit(limit)
             .execute()
         )
-        return [row["symbol"] for row in (r.data or [])]
+        self._attempts = {row["symbol"]: row.get("attempts") or 0 for row in (r.data or [])}
+        return list(self._attempts)
 
     def _get_pending_from_stock_data(self, limit: int) -> List[str]:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=STALE_DAYS)).isoformat()
@@ -97,37 +102,38 @@ class ScoreRefreshWorker:
         if not self.use_queue:
             return True
         try:
+            now = datetime.now(timezone.utc).isoformat()
             r = (
                 supabase.table("score_refresh_queue")
-                .update({"status": "processing", "locked_at": datetime.now(timezone.utc).isoformat(), "locked_by": "worker", "attempts": 1})
+                .update({"status": "processing", "locked_at": now, "locked_by": self.worker_id, "attempts": self._attempts.get(symbol, 0) + 1, "last_attempt_at": now})
                 .eq("symbol", symbol)
-                .in_("status", ["pending", "failed"])
+                .in_("status", ["pending", "failed", "completed"])
+                .or_(f"next_retry_at.is.null,next_retry_at.lte.{now}")
                 .execute()
             )
             return bool(r.data)
         except Exception:
             return False
 
-    def _complete_job(self, symbol: str, success: bool, error: str = None) -> None:
+    def _complete_job(self, symbol: str, success: bool, error: str = None,
+                      retry_delay: timedelta = timedelta(minutes=30),
+                      deferred: bool = False) -> None:
         if not self.use_queue:
             return
+        now = datetime.now(timezone.utc)
+        payload = {
+            "status": "completed" if success else "pending" if deferred else "failed",
+            "locked_by": None,
+            "locked_at": None,
+            "failure_reason": None if success else (error or "")[:500],
+            "next_retry_at": (now + (timedelta(days=STALE_DAYS) if success else retry_delay)).isoformat(),
+        }
+        if success:
+            payload["last_success_at"] = now.isoformat()
         try:
-            if success:
-                supabase.table("score_refresh_queue").update({
-                    "status": "completed",
-                    "last_success_at": datetime.now(timezone.utc).isoformat(),
-                    "locked_by": None,
-                    "locked_at": None,
-                }).eq("symbol", symbol).execute()
-            else:
-                retry_at = datetime.now(timezone.utc) + timedelta(minutes=30)
-                supabase.table("score_refresh_queue").update({
-                    "status": "failed",
-                    "failure_reason": (error or "")[:500],
-                    "next_retry_at": retry_at.isoformat(),
-                    "locked_by": None,
-                    "locked_at": None,
-                }).eq("symbol", symbol).execute()
+            (supabase.table("score_refresh_queue").update(payload)
+             .eq("symbol", symbol).eq("status", "processing")
+             .eq("locked_by", self.worker_id).execute())
         except Exception as e:
             logger.warning("Failed to update queue for %s: %s", symbol, e)
 
@@ -135,31 +141,44 @@ class ScoreRefreshWorker:
         symbols = self.get_pending_symbols(BATCH_SIZE)
         if not symbols:
             return {"processed": 0, "success": 0, "failed": 0, "message": "No pending stocks"}
-        success = 0
-        failed = 0
+        success = failed = processed = 0
+        budget_exhausted = False
         errors = []
         for symbol in symbols:
             if not self._claim_job(symbol):
                 continue
+            processed += 1
             try:
-                stock = self.market_service.get_stock(symbol)
-                if stock and stock.get("score_json"):
+                stock = self.market_service.refresh_stock(symbol)
+                score = stock.get("score_json") if stock else None
+                if isinstance(score, dict) and score.get("overall_score") is not None and stock.get("score_calculated_at") and stock.get("refresh_status") != "incomplete":
                     success += 1
                     self._complete_job(symbol, True)
                     logger.info("Refreshed %s", symbol)
                 else:
                     failed += 1
-                    self._complete_job(symbol, False, "No score produced")
-                    errors.append(f"{symbol}: no score produced")
+                    self._complete_job(symbol, False, "No new score produced", timedelta(days=1))
+                    errors.append(f"{symbol}: no new score produced")
+            except EgressLimitError as exc:
+                processed -= 1
+                budget_exhausted = True
+                self._complete_job(symbol, False, str(exc), timedelta(hours=1), deferred=True)
+                logger.info("Score refresh paused: %s", exc)
+                break
+            except SymbolNotFoundError as exc:
+                failed += 1
+                self._complete_job(symbol, False, str(exc), timedelta(days=7))
+                errors.append(f"{symbol}: symbol unavailable")
             except Exception as exc:
                 failed += 1
                 self._complete_job(symbol, False, f"{type(exc).__name__}: {exc}")
                 errors.append(f"{symbol}: {type(exc).__name__}: {str(exc)[:100]}")
                 logger.warning("Failed to refresh %s: %s", symbol, exc)
         return {
-            "processed": len(symbols),
+            "processed": processed,
             "success": success,
             "failed": failed,
+            "budget_exhausted": budget_exhausted,
             "symbols": symbols,
             "errors": errors[:10],
             "queue_mode": self.use_queue,
@@ -171,19 +190,24 @@ class ScoreRefreshWorker:
         total_success = 0
         total_failed = 0
         batches = 0
+        budget_exhausted = False
         self.recover_abandoned_locks()
         while batches < MAX_BATCHES and (time.time() - start_time) < MAX_RUNTIME_SECONDS:
             batch = self.run_batch()
+            budget_exhausted = batch.get("budget_exhausted", False)
             if batch["processed"] == 0:
                 break
             total_processed += batch["processed"]
             total_success += batch["success"]
             total_failed += batch["failed"]
             batches += 1
+            if budget_exhausted:
+                break
             if batch["failed"] == batch["processed"] and batch["processed"] > 0:
                 logger.warning("All stocks in batch failed, stopping")
                 break
         return {
+            "budget_exhausted": budget_exhausted,
             "batches": batches,
             "total_processed": total_processed,
             "total_success": total_success,

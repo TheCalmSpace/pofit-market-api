@@ -9,6 +9,7 @@ from app.core.supabase import supabase
 from app.repositories.stock_repository import StockRepository
 from app.repositories.stock_data_repository import StockDataRepository
 from app.services.market_data_service import MarketDataService, CACHE_TTL
+from app.services.yahoo_egress import EgressLimitError
 from app.services.yahoo_service import MarketDataUnavailableError, SymbolNotFoundError
 from app.utils.postgrest import batched, normalized_unique_symbols, SYMBOL_BATCH_SIZE
 
@@ -35,6 +36,7 @@ class IngestionReport:
     failed: int = 0
     skipped: int = 0
     yahoo_rate_limited: bool = False
+    budget_exhausted: bool = False
     duration_seconds: float = 0.0
     errors: List[str] = field(default_factory=list)
 
@@ -44,7 +46,7 @@ class IngestionReport:
             f"missing={self.missing_cache} stale={self.stale_cache} fresh={self.fresh_cache} "
             f"processed={self.processed} succeeded={self.succeeded} failed={self.failed} "
             f"skipped={self.skipped} rate_limited={self.yahoo_rate_limited} "
-            f"duration={self.duration_seconds:.1f}s"
+            f"budget_exhausted={self.budget_exhausted} duration={self.duration_seconds:.1f}s"
         )
 
 
@@ -166,6 +168,8 @@ class StockDataIngestionService:
         try:
             self.market.refresh_stock(symbol)
             return True
+        except EgressLimitError:
+            raise
         except SymbolNotFoundError as exc:
             logger.warning("Symbol not found during ingestion: %s", exc)
             return False
@@ -244,6 +248,13 @@ class StockDataIngestionService:
                 else:
                     report.failed += 1
                     report.errors.append(f"{symbol}: refresh failed")
+            except EgressLimitError as exc:
+                report.budget_exhausted = True
+                report.failed += 1
+                report.errors.append(f"{symbol}: {exc}")
+                report.skipped = len(to_process) - i - 1
+                logger.warning("Ingestion paused: %s", exc)
+                break
             except MarketDataUnavailableError as exc:
                 msg = str(exc).lower()
                 if any(marker in msg for marker in ("429", "rate limit", "too many requests")):

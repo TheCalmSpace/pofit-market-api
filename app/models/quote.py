@@ -72,6 +72,7 @@ class QuoteResponse(BaseModel):
     market_cap: Optional[int] = None
 
     previous_close: Optional[float] = None
+    market_timestamp: Optional[str] = None
 
     # 3-month average daily traded volume (shares)
     average_volume_90d: Optional[int] = None

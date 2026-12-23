@@ -216,7 +216,7 @@ class StockDataRepository:
         """Return lightweight score cache data for a symbol."""
         result = (
             supabase.table("stock_data")
-            .select("symbol, quote_json, metrics_json, score_json, updated_at")
+            .select("symbol, quote_json, metrics_json, score_json, updated_at, score_calculated_at, cache_status, financials_json, financial_history_json")
             .eq("symbol", symbol.upper())
             .limit(1)
             .execute()

@@ -25,7 +25,7 @@ def get_score(symbol: str):
     try:
         cached = stock_data_repo.get_score_data(symbol)
 
-        if not cached or not market_service._is_cache_valid(cached):
+        if not cached or not isinstance(cached.get("score_json"), dict) or cached["score_json"].get("overall_score") is None:
             stock = market_service.get_stock(symbol)
             cached = stock_data_repo.get_score_data(symbol)
         else:
@@ -79,7 +79,7 @@ def get_score(symbol: str):
             # Return cached score as stale
             response = ScoreResponse(**cached_score)
             response.data_as_of = gate_report.data_as_of
-            response.calculated_at = gate_report.calculated_at
+            response.calculated_at = (raw_cache or {}).get("score_calculated_at") or (raw_cache or {}).get("updated_at")
             response.data_quality_status = "stale"
             response.company_type = gate_report.company_type
             response.unavailable_metrics = gate_report.unavailable_metrics
@@ -109,6 +109,15 @@ def get_score(symbol: str):
 
     quality = DataQualityAssessor.assess_score(raw_cache)
 
+    if quality["status"] == "stale":
+        response = ScoreResponse(**stock["score_json"])
+        response.data_as_of = quality.get("data_as_of")
+        response.calculated_at = (raw_cache or {}).get("score_calculated_at") or (raw_cache or {}).get("updated_at")
+        response.data_quality_status = "stale"
+        response.company_type = gate_report.company_type
+        response.unavailable_metrics = gate_report.unavailable_metrics
+        return response
+
     if quality["status"] != "fresh":
         return ScoreResponse(
             symbol=symbol.upper(),
@@ -125,7 +134,7 @@ def get_score(symbol: str):
 
     response = ScoreResponse(**stock["score_json"])
     response.data_as_of = gate_report.data_as_of
-    response.calculated_at = gate_report.calculated_at
+    response.calculated_at = (raw_cache or {}).get("score_calculated_at") or (raw_cache or {}).get("updated_at")
     response.model_version = quality.get("model_version")
     response.data_quality_status = "fresh"
     response.company_type = gate_report.company_type

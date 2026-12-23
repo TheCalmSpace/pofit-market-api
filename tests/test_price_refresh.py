@@ -30,11 +30,14 @@ class TestLightweightRefresh:
         service.stock_repo = MagicMock()
         service.stock_repo.get_by_symbol.return_value = {"exchange": "NSE"}
         service.stock_data_repo = MagicMock()
-        service._stored_payload = MagicMock(return_value={"score_json": {"overall_score": 50}})
+        service.stock_data_repo.get_quote_data.return_value = {"quote_json": {"company_name": "Reliance", "currency": "INR", "current_price": 2400.0}}
 
         result = service.refresh_quote("RELIANCE")
         assert result is not None
         assert mock_ticker_cls.called
+        assert "info" not in mock_ticker.__dict__ or not mock_ticker.info.called
+        assert service.stock_data_repo.save.call_args.args[1].keys() == {"quote_json"}
+        assert result["quote_json"]["company_name"] == "Reliance"
 
     @patch("yfinance.Ticker")
     def test_market_timestamp_persisted(self, mock_ticker_cls):
@@ -50,11 +53,11 @@ class TestLightweightRefresh:
         service.stock_repo = MagicMock()
         service.stock_repo.get_by_symbol.return_value = {"exchange": "NSE"}
         service.stock_data_repo = MagicMock()
-        service._stored_payload = MagicMock(return_value={"score_json": {"overall_score": 50}})
+        service.stock_data_repo.get_quote_data.return_value = {"quote_json": {"company_name": "Reliance", "currency": "INR", "current_price": 2400.0}}
 
         result = service.refresh_quote("RELIANCE")
         assert result is not None
         call_args = service.stock_data_repo.save.call_args
         assert call_args is not None
         payload = call_args[0][1]
-        assert payload["quote_json"]["market_timestamp"] == "2026-12-08T15:30:00+05:30"
+        assert payload["quote_json"]["market_timestamp"] == "2026-12-08T10:00:00+00:00"
