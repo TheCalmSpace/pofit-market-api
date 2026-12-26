@@ -58,6 +58,32 @@ def _legacy_mode_for_existing_regressions(monkeypatch):
     monkeypatch.setenv("POFIT_AUTOMATION_OWNER", "legacy")
 
 
+
+@pytest.fixture(autouse=True)
+def _fixed_clock_for_legacy_performance_contracts(request, monkeypatch):
+    """Daily-return contracts use a real weekday, independent of CI run date.
+
+    Keep the genuine trading calendar enabled; explicit clock mocks in
+    individual tests can still override this default.
+    """
+    from datetime import datetime
+    from app.services import performance_service
+
+    module = request.module
+    if module.__name__.split(".")[-1] not in {
+        "test_performance", "test_benchmark_performance"
+    } and request.node.name != "test_performance_snapshot_is_egress_neutral_and_steps_nav_from_cache":
+        return
+
+    class TradingDayClock(datetime):
+        @classmethod
+        def utcnow(cls):
+            return cls(2026, 9, 21, 18, 0, 0)
+
+    monkeypatch.setattr(performance_service, "datetime", TradingDayClock)
+    monkeypatch.setattr(module, "datetime", TradingDayClock)
+
+
 # Jobs the scheduler asked to run while tests were active. Non-empty means
 # the scheduler really did fire during the run.
 SUBMITTED_JOBS = []

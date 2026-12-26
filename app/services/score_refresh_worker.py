@@ -113,14 +113,21 @@ class ScoreRefreshWorker:
             priority = (due().in_("symbol", self.priority_symbols)
                         .order("last_attempt_at", nullsfirst=True)
                         .order("symbol").limit(limit).execute().data or [])
-        remaining = limit - len(priority)
-        general = []
-        if remaining:
-            general = (due().order("last_attempt_at", nullsfirst=True)
-                       .order("priority").order("created_at")
-                       .limit(limit).execute().data or [])
+        # Interleave priority and general jobs from the first request. A
+        # bounded batch can stop after just a few stocks.
+        general = (due().order("last_attempt_at", nullsfirst=True)
+                   .order("priority").order("created_at")
+                   .limit(limit + len(self.priority_symbols)).execute().data or [])
+        prioritized = set(self.priority_symbols)
+        general = [row for row in general if row["symbol"] not in prioritized]
+        ordered = []
+        for index in range(max(len(priority), len(general))):
+            if index < len(priority):
+                ordered.append(priority[index])
+            if index < len(general):
+                ordered.append(general[index])
         self._attempts = {}
-        for row in priority + general:
+        for row in ordered:
             self._attempts.setdefault(row["symbol"], row.get("attempts") or 0)
         self._attempts = dict(list(self._attempts.items())[:limit])
         return list(self._attempts)
@@ -192,7 +199,7 @@ class ScoreRefreshWorker:
         symbols = self.get_pending_symbols(BATCH_SIZE)
         if not symbols:
             return {"processed": 0, "success": 0, "failed": 0, "message": "No pending stocks"}
-        success = failed = processed = 0
+        success = failed = processed = provider_failures = 0
         budget_exhausted = False
         run_limit_reached = False
         errors = []
@@ -209,8 +216,9 @@ class ScoreRefreshWorker:
                     logger.info("Refreshed %s", symbol)
                 else:
                     failed += 1
-                    self._complete_job(symbol, False, "No new score produced", timedelta(days=1))
-                    errors.append(f"{symbol}: no new score produced")
+                    reason = (stock or {}).get("refresh_reason") or "No new score produced"
+                    self._complete_job(symbol, False, reason, timedelta(days=1))
+                    errors.append(f"{symbol}: {reason}")
             except RunEgressLimitError as exc:
                 processed -= 1
                 run_limit_reached = True
@@ -233,6 +241,7 @@ class ScoreRefreshWorker:
                 errors.append(f"{symbol}: symbol unavailable")
             except Exception as exc:
                 failed += 1
+                provider_failures += 1
                 self._complete_job(symbol, False, f"{type(exc).__name__}: {exc}")
                 errors.append(f"{symbol}: {type(exc).__name__}: {str(exc)[:100]}")
                 logger.warning("Failed to refresh %s: %s", symbol, exc)
@@ -240,6 +249,7 @@ class ScoreRefreshWorker:
             "processed": processed,
             "success": success,
             "failed": failed,
+            "provider_failures": provider_failures,
             "budget_exhausted": budget_exhausted,
             "run_limit_reached": run_limit_reached,
             "symbols": symbols,
@@ -283,8 +293,9 @@ class ScoreRefreshWorker:
                 break
             if run_limit_reached and batch["success"] > 0:
                 continue
-            if batch["failed"] == batch["processed"] and batch["processed"] > 0:
-                logger.warning("All stocks in batch failed, stopping")
+            if (batch["failed"] == batch["processed"] and batch["processed"] > 0
+                    and batch.get("provider_failures", batch["failed"]) > 0):
+                logger.warning("Batch failed with upstream errors, stopping")
                 break
         return {
             "budget_exhausted": budget_exhausted,

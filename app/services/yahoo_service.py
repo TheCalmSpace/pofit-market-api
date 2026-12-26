@@ -155,7 +155,20 @@ class YahooService:
         ticker = _ticker if _ticker is not None else yf.Ticker(normalized_symbol, session=self._session)
 
         info = self._get_info(ticker=ticker, symbol=normalized_symbol)
-        fast_info = self._get_fast_info(ticker=ticker)
+        # Fast-info properties can trigger extra history requests. Fetch only
+        # fields absent from the quote we already acquired.
+        fast_keys = []
+        for keys, existing in (
+            (("last_price", "lastPrice"), self._first_number(info.get("currentPrice"), info.get("regularMarketPrice"))),
+            (("currency",), self._first_string(info.get("currency"))),
+            (("exchange",), self._first_string(info.get("exchange"), info.get("fullExchangeName"))),
+            (("market_cap",), self._first_int(info.get("marketCap"))),
+            (("previous_close",), self._first_number(info.get("previousClose"), info.get("regularMarketPreviousClose"))),
+            (("average_volume",), self._first_int(info.get("averageDailyVolume3Month"), info.get("averageVolume"))),
+        ):
+            if existing is None:
+                fast_keys.extend(keys)
+        fast_info = self._get_fast_info(ticker=ticker, keys=fast_keys)
 
         current_price = self._first_number(
             info.get("currentPrice"),
@@ -329,7 +342,12 @@ class YahooService:
         if self._is_invalid_symbol_info(info):
             raise SymbolNotFoundError(normalized_symbol)
 
-        fast_info = self._get_fast_info(ticker=ticker)
+        fast_keys = []
+        if self._first_string(info.get("currency"), info.get("financialCurrency")) is None:
+            fast_keys.append("currency")
+        if self._first_int(info.get("marketCap")) is None:
+            fast_keys.append("market_cap")
+        fast_info = self._get_fast_info(ticker=ticker, keys=fast_keys)
         # An empty statement is an expected coverage gap. A fetch exception is
         # an upstream failure and must remain visible as such.
         income_statement = self._get_statement(
@@ -476,7 +494,8 @@ class YahooService:
         if self._is_invalid_symbol_info(info):
             raise SymbolNotFoundError(normalized_symbol)
 
-        fast_info = self._get_fast_info(ticker=ticker)
+        fast_keys = ["currency"] if self._first_string(info.get("currency"), info.get("financialCurrency")) is None else []
+        fast_info = self._get_fast_info(ticker=ticker, keys=fast_keys)
         income_statement = self._get_statement(
             ticker=ticker,
             attribute_name="financials",
@@ -522,11 +541,7 @@ class YahooService:
                         year,
                         *self._OPERATING_CASH_FLOW_ROWS,
                     ),
-                    free_cash_flow=self._get_statement_value_by_year(
-                        cash_flow,
-                        year,
-                        *self._FREE_CASH_FLOW_ROWS,
-                    ),
+                    free_cash_flow=self._get_annual_fcf(cash_flow, year),
                     capital_expenditure=self._get_statement_value_by_year(
                         cash_flow,
                         year,
@@ -705,13 +720,26 @@ class YahooService:
         pairs = (
             (("Diluted NI Availto Com Stockholders", "Diluted NI Available To Common Stockholders"),
              ("Diluted Average Shares",)),
-            (("Basic NI Availto Com Stockholders", "Basic NI Available To Common Stockholders"),
+            (("Basic NI Availto Com Stockholders", "Basic NI Available To Common Stockholders",
+              "Net Income Common Stockholders", "Net Income Available To Common Stockholders"),
              ("Basic Average Shares",)),
         )
         for income_rows, share_rows in pairs:
             for income, shares in self._annual_component_pair(statement, year, income_rows, share_rows):
                 if shares > 0 and math.isfinite(income / shares):
                     return income / shares
+        return None
+
+    def _get_annual_fcf(self, statement: Any, year: int) -> Optional[float]:
+        reported = self._get_statement_value_by_year(statement, year, *self._FREE_CASH_FLOW_ROWS)
+        if reported is not None:
+            return reported
+        # Capex on Yahoo cash-flow statements is a signed cash outflow.
+        for operating, capex in self._annual_component_pair(
+            statement, year, self._OPERATING_CASH_FLOW_ROWS, self._CAPITAL_EXPENDITURE_ROWS
+        ):
+            if capex <= 0 and math.isfinite(operating + capex):
+                return operating + capex
         return None
 
     def _get_statement_value_for_columns(
@@ -829,16 +857,9 @@ class YahooService:
     def _statement_has_row(statement: Any, row_name: str) -> bool:
         return YahooService._resolve_statement_row(statement, row_name) is not None
 
-    def _get_fast_info(self, ticker: Any) -> Dict[str, Any]:
-        keys = (
-            "currency",
-            "exchange",
-            "last_price",
-            "lastPrice",
-            "market_cap",
-            "previous_close",
-            "average_volume",
-        )
+    def _get_fast_info(self, ticker: Any, keys: Sequence[str]) -> Dict[str, Any]:
+        if not keys:
+            return {}
         fast_info: Dict[str, Any] = {}
 
         try:

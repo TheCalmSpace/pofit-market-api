@@ -148,5 +148,10 @@ def _annotate_growth(response, cached):
     response.growth_input_status = coverage["growth_input_status"]
     response.growth_input_count = coverage["growth_input_count"]
     if coverage["growth_input_status"] == "missing":
+        # Preserve the existing v1 total; do not display absent growth inputs
+        # as a measured zero growth component on any public research page.
+        response.growth_score = None
+        if response.summary is not None:
+            response.summary.growth = "Unavailable"
         response.unavailable_metrics = list(dict.fromkeys([*response.unavailable_metrics, "growth_score_inputs"]))
     return response

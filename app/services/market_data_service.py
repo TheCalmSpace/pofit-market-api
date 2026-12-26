@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 import math
 from typing import Any, Dict, Optional
 
+from app.models.financial_history import FinancialHistoryAnnualItem, FinancialHistoryResponse
 from app.services.yahoo_run_scope import bounded_yahoo_run
 from app.repositories.stock_repository import StockRepository
 from app.repositories.stock_data_repository import StockDataRepository
@@ -264,15 +265,18 @@ class MarketDataService:
 
         cached = self.stock_data_repo.get(symbol)
         cached = cached if isinstance(cached, dict) else {}
+        history = self._recover_reported_growth_history(cached.get("financial_history_json"), history)
         old_score = cached.get("score_json")
-        if isinstance(old_score, dict) and old_score.get("overall_score") is not None:
-            if (
-                not required_financial_data_available
-                or self._loses_growth_history(cached.get("financial_history_json"), to_dict(history))
-            ):
-                # Do not publish a lower-coverage acquisition as a fresh
-                # score. Keep the verified inputs and calculation intact.
-                return {**cached, "refresh_status": "incomplete"}
+        refresh_reason = None
+        if not required_financial_data_available:
+            refresh_reason = f"Financial snapshot incomplete: financials={financials.data_status}, history={history.data_status}"
+        elif (isinstance(old_score, dict) and old_score.get("overall_score") is not None
+              and self._loses_growth_history(cached.get("financial_history_json"), to_dict(history))):
+            refresh_reason = "Provider growth history coverage regressed"
+        if refresh_reason and isinstance(old_score, dict) and old_score.get("overall_score") is not None:
+            # Keep the last verified score and timestamps if recovery cannot
+            # identify a reliable same-period value. Never fabricate freshness.
+            return {**cached, "refresh_status": "incomplete", "refresh_reason": refresh_reason}
 
         metrics = None
         score = None
@@ -303,7 +307,89 @@ class MarketDataService:
             payload,
         )
 
+        if refresh_reason:
+            return {**payload, "refresh_status": "incomplete", "refresh_reason": refresh_reason}
         return payload
+
+    @staticmethod
+    def _recover_reported_growth_history(previous: Any, current: FinancialHistoryResponse) -> FinancialHistoryResponse:
+        """Recover already reported values only with corroborated fiscal periods.
+
+        Old caches have year labels, not exact period ends. Require matching
+        security/currency and at least two independent nonzero statement
+        anchors, with no conflicts among available anchors, before joining
+        same-year values. Refuse ambiguous histories or EPS basis changes.
+        """
+        if (not isinstance(previous, dict) or current.data_status != "available"
+                or previous.get("data_status") != "available"
+                or not current.currency or previous.get("currency") != current.currency
+                or previous.get("symbol") != current.symbol or not current.annual):
+            return current
+        old_rows = previous.get("annual")
+        if not isinstance(old_rows, list):
+            return current
+
+        def reported(value):
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+        def same(a, b):
+            return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+
+        old = {}
+        for row in old_rows:
+            if not isinstance(row, dict) or type(row.get("year")) is not int:
+                return current
+            if row["year"] in old:
+                return current
+            old[row["year"]] = row
+        new = {item.year: item for item in current.annual}
+        if len(new) != len(current.annual):
+            return current
+
+        # Across the three statements, corroborate the fiscal period rather
+        # than assuming the same calendar-year label is sufficient.
+        anchors = ("net_income", "gross_profit", "operating_income",
+                   "operating_cash_flow", "total_assets", "shareholders_equity")
+        verified = set()
+        for year in old.keys() & new.keys():
+            pairs = [(old[year].get(k), getattr(new[year], k)) for k in anchors]
+            common = [(a, b) for a, b in pairs if reported(a) and reported(b)]
+            if (sum(a != 0 and b != 0 and same(a, b) for a, b in common) >= 2
+                    and all(same(a, b) for a, b in common)):
+                verified.add(year)
+        if not verified:
+            return current
+
+        # EPS may be restated after a split. Supplement only when overlapping
+        # reported EPS agrees, or when all current EPS is missing (no mixing).
+        eps_pairs = [(old[y].get("eps"), new[y].eps) for y in verified
+                     if reported(old[y].get("eps")) and reported(new[y].eps)]
+        eps_compatible = (all(not reported(x.eps) for x in new.values())
+                          or bool(eps_pairs) and all(same(a, b) for a, b in eps_pairs))
+        annual = []
+        for item in current.annual:
+            patch = {}
+            if item.year in verified:
+                for field in ("revenue", "eps", "free_cash_flow"):
+                    value = old[item.year].get(field)
+                    if (getattr(item, field) is None and reported(value)
+                            and (field != "eps" or eps_compatible)):
+                        patch[field] = value
+            annual.append(item.model_copy(update=patch) if patch else item)
+
+        # Keep the rolling six-year window needed for exact five-year CAGR.
+        # Never replace a current year containing reported statement values.
+        for year, row in old.items():
+            if max(new) - 5 <= year < min(new):
+                try:
+                    item = FinancialHistoryAnnualItem.model_validate(row)
+                except (TypeError, ValueError):
+                    continue
+                if not eps_compatible:
+                    item = item.model_copy(update={"eps": None})
+                if any(reported(getattr(item, k)) for k in ("revenue", "eps", "free_cash_flow")):
+                    annual.append(item)
+        return current.model_copy(update={"annual": sorted(annual, key=lambda x: x.year, reverse=True)})
 
     @staticmethod
     def _loses_growth_history(previous: Any, current: Any) -> bool:
