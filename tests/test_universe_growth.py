@@ -11,6 +11,10 @@ from app.services.metrics_service import MetricsService
 from app.services.score_refresh_worker import ScoreRefreshWorker
 from app.services.yahoo_service import YahooService
 
+# Capture the method before the autouse outbound guard is installed. Only invoke
+# it with an injected, fully fake ticker; the guard remains active everywhere else.
+_get_quote_with_fake_ticker = YahooService.get_quote
+
 
 def test_complete_quote_does_not_fetch_fast_info():
     class Ticker:
@@ -22,7 +26,7 @@ def test_complete_quote_does_not_fetch_fast_info():
             raise AssertionError("must not request fast_info")
     service = YahooService()
     with patch.object(service, "_get_fast_info", wraps=service._get_fast_info) as fast:
-        quote = service.get_quote("TEST", _ticker=Ticker())
+        quote = _get_quote_with_fake_ticker(service, "TEST", _ticker=Ticker())
         assert quote.current_price == 100
         assert quote.average_volume_90d == 500
         assert fast.call_args.kwargs["keys"] == []
@@ -35,7 +39,7 @@ def test_fast_info_only_asked_for_missing_fields():
     ticker.fast_info = {"average_volume": 500}
     service = YahooService()
     with patch.object(service, "_get_fast_info", wraps=service._get_fast_info) as fast:
-        quote = service.get_quote("TEST", _ticker=ticker)
+        quote = _get_quote_with_fake_ticker(service, "TEST", _ticker=ticker)
         assert quote.average_volume_90d == 500
         assert fast.call_args.kwargs["keys"] == ["average_volume"]
 
