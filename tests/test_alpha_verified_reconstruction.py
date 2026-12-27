@@ -113,7 +113,7 @@ def test_scheduled_audit_records_coverage_without_publishing_nav():
             patch.object(scheduler, "_alpha_audit_heartbeat", {}) as heartbeat, \
             patch.object(scheduler, "PerformanceService") as legacy:
         acquire.return_value.refresh_market_prices.return_value = ({}, {})
-        scheduler.refresh_alpha_prices("IN")
+        scheduler._refresh_and_audit_alpha_prices("IN")
         acquire.return_value.refresh_market_prices.assert_called_once_with("IN")
         audit.assert_called_once_with("IN")
         legacy.assert_not_called()
