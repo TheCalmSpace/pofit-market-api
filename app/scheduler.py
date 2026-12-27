@@ -220,6 +220,10 @@ def automation_status():
 
 
 def refresh_alpha_prices(market: str):
+	_refresh_and_audit_alpha_prices(market)
+
+
+def _refresh_and_audit_alpha_prices(market: str):
 	try:
 		report, recovery = AlphaPriceService().refresh_market_prices(market)
 		logger.info("Alpha close prices %s: %s", market, report)
