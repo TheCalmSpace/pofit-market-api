@@ -116,18 +116,17 @@ def test_incomplete_financial_snapshot_preserves_score_but_can_save_newer_quote(
         assert result["quote_json"] == previous
 
 
-def test_score_heartbeat_includes_measured_usage_only_after_worker_runs():
+def test_score_heartbeat_reports_measured_usage_without_running_jobs():
     from app import scheduler
-    with patch.object(scheduler, "ScoreRefreshWorker") as worker, patch.object(
-        scheduler, "_score_heartbeat", {}
-    ), patch.object(scheduler, "scheduler") as scheduled:
-        worker.return_value.run_multiple_batches.return_value = {
-            "total_processed": 4, "total_success": 4, "total_failed": 0,
-            "budget_exhausted": False, "requests": 72, "response_bytes": 400_000,
-            "boundary_pauses": 1,
-        }
+    usage = {"requests": 72, "response_bytes": 400_000, "boundary_pauses": 1}
+    heartbeat = {"score_run_status": "progress", "score_run_at": "verified",
+                 "score_run_usage": usage}
+    with patch.object(scheduler, "_score_heartbeat", heartbeat), patch.object(
+        scheduler, "scheduler"
+    ) as scheduled, patch.object(scheduler, "ScoreRefreshWorker") as worker:
         scheduled.running = True
-        scheduler.refresh_scores()
         report = scheduler.automation_status()
+        worker.assert_not_called()
     assert report["score_run_status"] == "progress"
-    assert report["score_run_usage"] == {"requests": 72, "response_bytes": 400_000, "boundary_pauses": 1}
+    assert report["score_run_usage"] == usage
+    assert report["score_run_usage"] is not usage
