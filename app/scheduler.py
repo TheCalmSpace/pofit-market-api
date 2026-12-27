@@ -10,6 +10,7 @@ from app.services.automation_mode import coordinated_automation
 from app.services.score_refresh_worker import ScoreRefreshWorker
 from app.services.alpha_price_service import AlphaPriceService
 from app.services.alpha_verified_reconstruction import audit_cached_market, summarize_audit
+from app.services.alpha_verified_reporting import record_verified_audit
 from app.services.alpha_portfolio_service import AlphaPortfolioService
 from app.services.market_data_service import MarketDataService
 from app.services.performance_service import PerformanceService
@@ -94,7 +95,8 @@ def generate_india():
 			if coordinated_automation() and not alpha_service.audit_membership("IN")["consistent"]:
 				logger.error("Alpha IN membership audit failed; holding changes paused")
 				return
-			count = alpha_service.reconcile_market("IN")
+			count = (alpha_service.reconcile_verified_market("IN", result)
+				if coordinated_automation() else alpha_service.reconcile_market("IN"))
 			print(f"Alpha portfolio updated; holdings={count} (IN)")
 		else:
 			logger.warning("No eligible picks for IN; keeping existing Alpha holdings")
@@ -131,7 +133,8 @@ def generate_usa():
 			if coordinated_automation() and not alpha_service.audit_membership("US")["consistent"]:
 				logger.error("Alpha US membership audit failed; holding changes paused")
 				return
-			count = alpha_service.reconcile_market("US")
+			count = (alpha_service.reconcile_verified_market("US", result)
+				if coordinated_automation() else alpha_service.reconcile_market("US"))
 			print(f"Alpha portfolio updated; holdings={count} (US)")
 		else:
 			logger.warning("No eligible picks for US; keeping existing Alpha holdings")
@@ -234,10 +237,13 @@ def _refresh_and_audit_alpha_prices(market: str):
 	# Audit the persisted closes after acquisition, even if the provider failed.
 	# No legacy NAV reads/writes, and no additional market-data requests.
 	try:
-		audit = summarize_audit(audit_cached_market(market))
+		result = audit_cached_market(market)
+		record_verified_audit(market, result)
+		audit = summarize_audit(result)
 	except Exception:
 		logger.exception("Alpha cached-price audit failed for %s", market)
 		audit = {"market": market, "status": "failed", "reason": "cache_audit_error"}
+		record_verified_audit(market, audit)
 	audit["checked_at"] = datetime.now(timezone.utc).isoformat()
 	_alpha_audit_heartbeat[market] = audit
 	logger.info("Alpha cached-price audit %s: %s", market, audit)

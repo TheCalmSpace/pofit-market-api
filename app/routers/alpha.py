@@ -1,5 +1,4 @@
-from typing import List, Optional
-from datetime import datetime, timezone
+from typing import Optional
 
 from fastapi import APIRouter, Query
 
@@ -10,6 +9,7 @@ from app.repositories.alpha_history_repository import AlphaHistoryRepository
 from app.services.performance_service import PerformanceService
 from app.services.automation_mode import coordinated_automation
 from app.services.alpha_score_view import with_latest_scores
+from app.services.alpha_verified_reporting import get_verified_report
 from app.repositories.stock_data_repository import StockDataRepository
 import logging
 from app.core.supabase import supabase
@@ -63,21 +63,13 @@ def history(market: Optional[str] = None, limit: int = 200):
 
 
 def _public_performance_report(market: str, period: str) -> dict:
-    service = PerformanceService()
     if coordinated_automation():
-        # Existing snapshots extend an unverified price/membership history.
-        # Acquisition now runs independently, but returns must not be
-        # presented as verified until historical reconciliation is approved.
-        return service._not_available(
-            market, period, service.BENCHMARKS.get(market),
-            datetime.now(timezone.utc),
-            "Alpha performance is undergoing historical price and membership validation.",
-        )
-    return service.report_performance(market, period)
+        return get_verified_report(market, period)
+    return PerformanceService().report_performance(market, period)
 
 
 def _build_performance_summary(market: str) -> dict:
-	"""Build the Alpha performance payload from stored NAV snapshots.
+	"""Build the Alpha performance payload from verified closes or legacy NAVs.
 
 	Returns are derived with the canonical `report_performance`
 	calculation over the stored NAV series, then converted from a
@@ -91,7 +83,8 @@ def _build_performance_summary(market: str) -> dict:
 	"""
 	market = (market or "").upper()
 	report = _public_performance_report(market, "since-inception")
-	snapshot = perf_repo.get_latest(market) or {}
+	coordinated = coordinated_automation()
+	snapshot = {} if coordinated else (perf_repo.get_latest(market) or {})
 
 	portfolio_pct = report.get("portfolio_return")
 	benchmark_pct = report.get("benchmark_return")
@@ -116,13 +109,27 @@ def _build_performance_summary(market: str) -> dict:
 		"benchmark_return": benchmark_pct,
 		"alpha": alpha,
 		"excess_return": excess_return,
-		"portfolio_nav": snapshot.get("portfolio_nav") if not coordinated_automation() else None,
-		"benchmark_nav": snapshot.get("benchmark_nav") if not coordinated_automation() else None,
+		"portfolio_nav": report.get("portfolio_nav") if coordinated else snapshot.get("portfolio_nav"),
+		"benchmark_nav": report.get("benchmark_nav") if coordinated else snapshot.get("benchmark_nav"),
 		"as_of": snapshot.get("as_of") or report.get("as_of"),
-		"date": snapshot.get("date"),
-		"holdings_count": snapshot.get("holdings_count") or 0,
+		"date": report.get("date_end") if coordinated else snapshot.get("date"),
+		"holdings_count": report.get("holdings_count", 0) if coordinated else snapshot.get("holdings_count") or 0,
 		"benchmark": report.get("benchmark"),
 		"reason": report.get("reason"),
+		**({
+			"verified_cumulative": report.get("verified_cumulative", False),
+			"date_start": report.get("date_start"),
+			"daily_complete": report.get("daily_complete"),
+			"omitted_special_sessions": report.get("omitted_special_sessions", []),
+			"price_basis": report.get("price_basis"),
+			"coverage_warning": report.get("coverage_warning"),
+			"original_portfolio_return": (report["original_portfolio_return"] * 100
+				if report.get("original_portfolio_return") is not None else None),
+			"original_alpha": (report["original_alpha"]
+				if report.get("original_alpha") is not None else None),
+			"original_portfolio_nav": report.get("original_portfolio_nav"),
+			"original_holdings_count": report.get("original_holdings_count"),
+		} if coordinated else {}),
 	}
 
 

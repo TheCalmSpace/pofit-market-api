@@ -27,6 +27,17 @@ class AlphaPerformanceReportResponse(BaseModel):
 	reason: Optional[str] = None
 	date_start: Optional[str] = None
 	date_end: Optional[str] = None
+	verified_cumulative: Optional[bool] = None
+	daily_complete: Optional[bool] = None
+	omitted_special_sessions: Optional[List[str]] = None
+	price_basis: Optional[str] = None
+	coverage_warning: Optional[str] = None
+	portfolio_nav: Optional[float] = None
+	benchmark_nav: Optional[float] = None
+	original_portfolio_return: Optional[float] = None
+	original_alpha: Optional[float] = None
+	original_portfolio_nav: Optional[float] = None
+	original_holdings_count: Optional[int] = None
 
 
 class AlphaPerformanceSummaryResponse(BaseModel):

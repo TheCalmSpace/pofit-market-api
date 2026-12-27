@@ -18,6 +18,14 @@ logger = logging.getLogger(__name__)
 BENCHMARKS = {"IN": "^NSEI", "US": "^IXIC"}
 
 
+# Nasdaq corporate action: Catalyst Pharmaceuticals (CPRX) ceased trading
+# on July 14, 2026, before POFIT's official inception. Its original holdings
+# cannot be repaired by a later ticker reuse or an invented exit price.
+# Preserve missing coverage while avoiding futile provider calls.
+def _unrecoverable_historical_symbol(market, symbol):
+    return market == "US" and symbol == "CPRX"
+
+
 class AlphaPriceService:
     """Dedicated price ingestion for Alpha portfolio constituents and benchmarks."""
 
@@ -135,6 +143,9 @@ class AlphaPriceService:
                 return report
             for index, symbol in enumerate(symbols):
                 try:
+                    if _unrecoverable_historical_symbol(market, symbol):
+                        report["missing"].append(symbol)
+                        continue
                     # Resume a partially completed session without downloading
                     # already persisted, explicitly sourced daily bars again.
                     if self.price_service.has_verified_daily_bars(symbol, [previous, session]):
@@ -294,7 +305,8 @@ class AlphaPriceService:
             cursor = (utc.date().toordinal() * max_symbols +
                       (utc.hour % 2) * max(1, max_symbols // 2)) % len(symbols)
             rotated = symbols[cursor:] + symbols[:cursor]
-            candidates = [symbol for symbol in rotated if symbol in missing][:max_symbols]
+            candidates = [symbol for symbol in rotated if symbol in missing
+                          and not _unrecoverable_historical_symbol(market, symbol)][:max_symbols]
             for symbol in candidates:
                 report["attempted"].append(symbol)
                 try:
