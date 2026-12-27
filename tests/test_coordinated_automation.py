@@ -216,13 +216,14 @@ def test_automation_heartbeat_is_read_only(monkeypatch):
     stamp = datetime.now(timezone.utc).isoformat()
     with patch.object(scheduler, "scheduler") as sched, patch.object(
         scheduler, "_score_heartbeat", {"score_run_at": stamp, "score_run_status": "progress"}
-    ):
+    ), patch.object(scheduler, "ledger_usage", return_value={"status": "available", "today_requests": 12}):
         sched.running = True
         sched.get_job.return_value = object()
         report = scheduler.automation_status()
     assert report == {"owner": "oracle", "scheduler_running": True,
                       "score_job_registered": True, "score_run_at": stamp,
-                      "score_run_status": "progress"}
+                      "score_run_status": "progress",
+                      "egress": {"status": "available", "today_requests": 12}}
 
 
 def test_coordinated_mode_does_not_publish_unverified_nav(monkeypatch):
@@ -251,3 +252,4 @@ def test_growth_confidence_is_coverage_based_not_score_based():
     assert growth_coverage({"growth": {"revenue_cagr_3y": 0, "eps_cagr_3y": -10}})["growth_confidence"] == "moderate"
     assert growth_coverage({"growth": {"revenue_cagr_3y": 0, "eps_cagr_3y": -10,
                                       "free_cash_flow_cagr_3y": 5}})["growth_confidence"] == "high"
+

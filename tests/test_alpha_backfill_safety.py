@@ -666,13 +666,15 @@ def test_nse_budget_reservation_before_network_access():
         conn.execute("DELETE FROM egress_daily")
 
     # Exhaust the request count budget
-    for _ in range(PROJECT_DAILY_REQUESTS):
-        body_budget, _ = budget.reserve(100, 10)
-        assert body_budget > 0
+    from app.services.yahoo_run_scope import priority_market_data
+    with priority_market_data():
+        for _ in range(PROJECT_DAILY_REQUESTS):
+            body_budget, _ = budget.reserve(100, 10)
+            assert body_budget > 0
 
-    # Next request should fail at reservation time (before network)
-    with pytest.raises(EgressLimitError, match="budget exhausted"):
-        budget.reserve(100, 10)
+        # Even privileged Alpha acquisition cannot bypass the hard cap.
+        with pytest.raises(EgressLimitError, match="budget exhausted"):
+            budget.reserve(100, 10)
 
 
 def test_nse_budget_release_on_partial_read():
@@ -992,3 +994,4 @@ def test_egress_limits_unchanged():
             "IN",
             [f"S{index}" for index in range(service.MAX_SYMBOLS_PER_MARKET + 1)],
         )
+

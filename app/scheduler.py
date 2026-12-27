@@ -7,6 +7,8 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 from app.services.daily_top_picks_service import DailyTopPicksService
 from app.services.automation_mode import coordinated_automation
+from app.services.yahoo_run_scope import priority_market_data
+from app.services.yahoo_egress import ledger_usage
 from app.services.score_refresh_worker import ScoreRefreshWorker
 from app.services.alpha_price_service import AlphaPriceService
 from app.services.alpha_verified_reconstruction import audit_cached_market, summarize_audit
@@ -84,8 +86,9 @@ def generate_india():
 	print("Generating India Top Picks...")
 	print("=" * 80)
 	service = DailyTopPicksService()
-	result = (service.generate_country("IN", refresh_budget=0)
-		if coordinated_automation() else service.generate_country("IN"))
+	with priority_market_data():
+		result = (service.generate_country("IN", refresh_budget=0)
+			if coordinated_automation() else service.generate_country("IN"))
 	print(f"Generated {len(result)} India Top Picks")
 
 	alpha_service = AlphaPortfolioService()
@@ -122,8 +125,9 @@ def generate_usa():
 	print("Generating USA Top Picks...")
 	print("=" * 80)
 	service = DailyTopPicksService()
-	result = (service.generate_country("US", refresh_budget=0)
-		if coordinated_automation() else service.generate_country("US"))
+	with priority_market_data():
+		result = (service.generate_country("US", refresh_budget=0)
+			if coordinated_automation() else service.generate_country("US"))
 	print(f"Generated {len(result)} USA Top Picks")
 
 	alpha_service = AlphaPortfolioService()
@@ -218,7 +222,7 @@ def refresh_scores():
 
 
 def automation_status():
-	"""Minimal operational heartbeat; no secrets or database reads."""
+	"""Operational heartbeat with read-only local ledger, no external requests."""
 	running = bool(scheduler.running)
 	result = {
 		"owner": "oracle" if coordinated_automation() else "legacy",
@@ -231,6 +235,7 @@ def automation_status():
 		result["score_run_usage"] = dict(_score_heartbeat["score_run_usage"])
 	if _alpha_audit_heartbeat:
 		result["alpha_audits"] = dict(_alpha_audit_heartbeat)
+	result["egress"] = ledger_usage()
 	return result
 
 
@@ -240,7 +245,8 @@ def refresh_alpha_prices(market: str):
 
 def _refresh_and_audit_alpha_prices(market: str):
 	try:
-		report, recovery = AlphaPriceService().refresh_market_prices(market)
+		with priority_market_data():
+			report, recovery = AlphaPriceService().refresh_market_prices(market)
 		logger.info("Alpha close prices %s: %s", market, report)
 		if recovery is not None:
 			logger.info("Alpha historical coverage %s: %s", market, recovery)
