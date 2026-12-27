@@ -8,6 +8,7 @@ from curl_cffi.requests import Session
 
 from app.services.yahoo_run_scope import bounded_yahoo_run
 from app.services.egress_errors import EgressLimitError
+from app.utils.market_timestamp import parse_market_timestamp
 from app.models import (
     FinancialHistoryAnnualItem,
     FinancialHistoryResponse,
@@ -182,6 +183,7 @@ class YahooService:
 
         return QuoteResponse(
     symbol=normalized_symbol,
+    market_timestamp=self._market_timestamp_for_quote(info, current_price),
     company_name=(
         self._first_string(
             info.get("longName"),
@@ -216,6 +218,15 @@ class YahooService:
         fast_info.get("average_volume"),
     ),
       )
+
+    @classmethod
+    def _market_timestamp_for_quote(cls, info: Dict[str, Any], current_price: float) -> Optional[str]:
+        """Use a provider timestamp only when it belongs to the selected price."""
+        regular_price = cls._first_number(info.get("regularMarketPrice"))
+        if regular_price is None or not math.isclose(current_price, regular_price, rel_tol=1e-9):
+            return None
+        timestamp = parse_market_timestamp(info.get("regularMarketTime"))
+        return timestamp.isoformat() if timestamp else None
 
     @bounded_yahoo_run
     def search_symbols(self, query: str, max_results: int = 8) -> SearchResponse:

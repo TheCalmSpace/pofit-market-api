@@ -1,3 +1,5 @@
+import asyncio
+from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -93,16 +95,24 @@ def test_alpha_budget_pause_marks_remaining_symbols_and_stops():
 
 
 def test_quote_cache_uses_provider_timestamp_and_only_price_refresh():
+    from fastapi import BackgroundTasks
     from app.routers import quote
+    tasks = BackgroundTasks()
     value = {"symbol": "ABC", "company_name": "ABC", "current_price": 100,
              "market_timestamp": datetime.now(timezone.utc).isoformat()}
     with patch.object(quote, "stock_data_repo") as repo, patch.object(quote, "market_service") as market:
         repo.get_quote_data.return_value = {"quote_json": value}
-        assert quote.get_quote("ABC").current_price == 100
+        assert quote.get_quote("ABC", tasks).current_price == 100
         market.refresh_quote.assert_not_called()
+        assert not tasks.tasks
         value["market_timestamp"] = "2026-01-01T00:00:00Z"
         market.refresh_quote.side_effect = EgressLimitError("budget")
-        assert quote.get_quote("ABC").current_price == 100
+        assert quote.get_quote("ABC", tasks).current_price == 100
+        market.refresh_quote.assert_not_called()
+        assert len(tasks.tasks) == 1
+        # Running the background task must not raise on egress exhaustion.
+        with patch.object(quote, "_last_quote_refresh", None), patch.object(quote, "_quote_refresh_attempts", OrderedDict()):
+            asyncio.run(tasks())
         market.refresh_quote.assert_called_once_with("ABC")
         market.get_stock.assert_not_called()
 

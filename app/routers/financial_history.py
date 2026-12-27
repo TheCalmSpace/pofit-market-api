@@ -30,7 +30,7 @@ market_service = MarketDataService()
 def get_financial_history(symbol: str) -> FinancialHistoryResponse:
     try:
         # Try cache first
-        cached = stock_data_repo.get(symbol.upper())
+        cached = stock_data_repo.get_research_section(symbol.upper(), "financial_history_json")
         if cached and cached.get("financial_history_json") is not None:
             try:
                 return FinancialHistoryResponse(**cached["financial_history_json"])
@@ -76,7 +76,7 @@ def get_financial_history(symbol: str) -> FinancialHistoryResponse:
     except HTTPException:
         raise
     except Exception as exc:
-        cached = stock_data_repo.get(symbol.upper())
+        cached = stock_data_repo.get_research_section(symbol.upper(), "financial_history_json")
         if cached and cached.get("financial_history_json") is not None:
             try:
                 return FinancialHistoryResponse(**cached["financial_history_json"])
