@@ -267,3 +267,15 @@ class TestBatchSizeIsSafe:
             for batch in batched(symbols, SYMBOL_BATCH_SIZE)
         )
         assert longest_batch < MAX_SAFE_FILTER_LENGTH
+
+
+def test_prospective_alpha_entries_get_quote_budget_before_existing_holdings():
+    from app.services.daily_top_picks_service import _quote_refresh_order
+
+    ranking = [{"symbol": f"S{i:02}"} for i in range(20)]
+    existing = {f"S{i:02}" for i in range(12)} | {"CPRX", "OLD1", "OLD2"}
+    ordered = _quote_refresh_order(ranking, existing)
+    assert [r["symbol"] for r in ordered[:3]] == ["S12", "S13", "S14"]
+    assert [r["symbol"] for r in ranking] == [f"S{i:02}" for i in range(20)]
+    assert sorted(r["symbol"] for r in ordered) == sorted(r["symbol"] for r in ranking)
+    assert ordered[-1]["symbol"] == "S19"
