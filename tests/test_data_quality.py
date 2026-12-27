@@ -84,7 +84,7 @@ class TestMetricsCrashFix:
     def test_metrics_handles_symbol_not_found(self, mock_yahoo, mock_data_repo):
         from app.services.yahoo_service import SymbolNotFoundError
         mock_yahoo.get_financials.side_effect = SymbolNotFoundError("RELIANCE")
-        mock_data_repo.get.return_value = None
+        mock_data_repo.get_research_section.return_value = None
 
         response = client.get("/metrics/RELIANCE", headers=AUTH_HEADERS)
         assert response.status_code == 200
@@ -215,7 +215,7 @@ class TestBankHandling:
         from app.services.yahoo_service import SymbolNotFoundError
         mock_yahoo.get_financials.side_effect = SymbolNotFoundError("HDFCBANK")
         mock_repo.get_by_symbol.return_value = None
-        mock_data_repo.get.return_value = None
+        mock_data_repo.get_research_section.return_value = None
         mock_market.get_stock.side_effect = SymbolNotFoundError("HDFCBANK")
 
         response = client.get("/financials/HDFCBANK", headers=AUTH_HEADERS)

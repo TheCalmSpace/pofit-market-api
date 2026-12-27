@@ -32,7 +32,7 @@ def get_financials(symbol: str) -> FinancialsResponse:
     try:
         # Try cache first
         try:
-            cached = stock_data_repo.get(symbol.upper())
+            cached = stock_data_repo.get_research_section(symbol.upper(), "financials_json")
         except Exception:
             cached = None
         if cached and cached.get("financials_json") is not None:
@@ -69,7 +69,7 @@ def get_financials(symbol: str) -> FinancialsResponse:
         except SymbolNotFoundError as exc:
             # If we have cached data, return it even if stale
             try:
-                cached_fallback = stock_data_repo.get(symbol.upper())
+                cached_fallback = stock_data_repo.get_research_section(symbol.upper(), "financials_json")
             except Exception:
                 cached_fallback = None
             if cached_fallback and cached_fallback.get("financials_json") is not None:
@@ -83,7 +83,7 @@ def get_financials(symbol: str) -> FinancialsResponse:
             ) from exc
         except MarketDataUnavailableError as exc:
             try:
-                cached_fallback = stock_data_repo.get(symbol.upper())
+                cached_fallback = stock_data_repo.get_research_section(symbol.upper(), "financials_json")
             except Exception:
                 cached_fallback = None
             if cached_fallback and cached_fallback.get("financials_json") is not None:
@@ -103,7 +103,7 @@ def get_financials(symbol: str) -> FinancialsResponse:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except Exception as exc:
         try:
-            cached_fallback = stock_data_repo.get(symbol.upper())
+            cached_fallback = stock_data_repo.get_research_section(symbol.upper(), "financials_json")
         except Exception:
             cached_fallback = None
         if cached_fallback and cached_fallback.get("financials_json") is not None:

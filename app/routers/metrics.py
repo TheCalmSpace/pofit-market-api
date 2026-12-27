@@ -26,10 +26,10 @@ stock_data_repo = StockDataRepository()
 
 
 @router.get("/metrics/{symbol}")
-async def get_metrics(symbol: str):
+def get_metrics(symbol: str):
     # Try cache first
     try:
-        cached = stock_data_repo.get(symbol.upper())
+        cached = stock_data_repo.get_research_section(symbol.upper(), "metrics_json")
         if cached and cached.get("metrics_json") is not None:
             try:
                 return MetricsResponse(**cached["metrics_json"])
@@ -55,7 +55,7 @@ async def get_metrics(symbol: str):
     except MarketDataUnavailableError as exc:
         # Try cached fallback
         try:
-            cached_fb = stock_data_repo.get(symbol.upper())
+            cached_fb = stock_data_repo.get_research_section(symbol.upper(), "metrics_json")
             if cached_fb and cached_fb.get("metrics_json") is not None:
                 try:
                     return MetricsResponse(**cached_fb["metrics_json"])

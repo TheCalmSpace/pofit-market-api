@@ -29,6 +29,19 @@ class StockDataRepository:
 
         return result.data[0]
 
+    def get_research_section(self, symbol: str, section: str) -> Optional[Dict[str, Any]]:
+        """Read only the requested cached research section."""
+        if section not in {"metrics_json", "financials_json", "financial_history_json"}:
+            raise ValueError("Unknown research section")
+        result = (
+            supabase.table("stock_data")
+            .select(f"symbol,{section}")
+            .eq("symbol", symbol.upper())
+            .limit(1)
+            .execute()
+        )
+        return result.data[0] if result.data else None
+
     def get_many(self, symbols: List[str]) -> List[Dict[str, Any]]:
         """Return cached stock_data for multiple symbols.
 
@@ -85,7 +98,7 @@ class StockDataRepository:
             **payload,
         }
 
-        supabase.table("stock_data").upsert(data).execute()
+        supabase.table("stock_data").upsert(data, returning="minimal").execute()
 
     def list_all_metrics(self) -> List[Dict[str, Any]]:
         """Return cached metrics for the full stock universe."""
