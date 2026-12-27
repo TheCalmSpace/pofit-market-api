@@ -63,12 +63,12 @@ def history(market: Optional[str] = None, limit: int = 200):
 
 
 def _public_performance_report(market: str, period: str) -> dict:
-    if coordinated_automation():
+    if coordinated_automation() or period == "verified-forward":
         return get_verified_report(market, period)
     return PerformanceService().report_performance(market, period)
 
 
-def _build_performance_summary(market: str) -> dict:
+def _build_performance_summary(market: str, period: str = "since-inception") -> dict:
 	"""Build the Alpha performance payload from verified closes or legacy NAVs.
 
 	Returns are derived with the canonical `report_performance`
@@ -82,8 +82,8 @@ def _build_performance_summary(market: str) -> dict:
 	instead of a fabricated figure.
 	"""
 	market = (market or "").upper()
-	report = _public_performance_report(market, "since-inception")
-	coordinated = coordinated_automation()
+	report = _public_performance_report(market, period)
+	coordinated = coordinated_automation() or period == "verified-forward"
 	snapshot = {} if coordinated else (perf_repo.get_latest(market) or {})
 
 	portfolio_pct = report.get("portfolio_return")
@@ -130,16 +130,24 @@ def _build_performance_summary(market: str) -> dict:
 			"original_portfolio_nav": report.get("original_portfolio_nav"),
 			"original_holdings_count": report.get("original_holdings_count"),
 		} if coordinated else {}),
+		**({
+			"baseline_date": report.get("baseline_date"),
+			"removal_event_id": report.get("removal_event_id"),
+			"period_label": report.get("period_label"),
+		} if period == "verified-forward" else {}),
+		**({"forward_performance": _build_performance_summary("US", "verified-forward")}
+		   if coordinated and market == "US" and period == "since-inception" else {}),
 	}
 
 
 @router.get("/performance")
-def performance(market: Optional[str] = None):
+def performance(market: Optional[str] = None, period: str = "since-inception"):
+	period = period.lower()
 	if market:
-		return _build_performance_summary(market)
+		return _build_performance_summary(market, period)
 	return {
-		"india": _build_performance_summary("IN"),
-		"usa": _build_performance_summary("US"),
+		"india": _build_performance_summary("IN", period),
+		"usa": _build_performance_summary("US", period),
 	}
 
 
@@ -148,7 +156,7 @@ def alpha_performance_report(
 	market: str = Query(..., description="Market code: IN or US"),
 	period: str = Query(
 		...,
-		description="Period: 1m, 3m, 6m, 1y, since-inception, or fy2025-26",
+		description="Period: 1m, 3m, 6m, 1y, since-inception, fy2025-26, or verified-forward (US only)",
 	),
 ):
 	return _public_performance_report(market.upper(), period.lower())

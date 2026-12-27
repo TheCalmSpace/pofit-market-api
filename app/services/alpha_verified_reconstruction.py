@@ -5,7 +5,7 @@ NSE CMTR21775 (2026), CMTR76941 (2026 Muhurat), CMTR78111 (2027).
 Nasdaq 2026 holiday schedule, ETA2026-69 and ETA2026-79; 2027 Trading Calendar.
 The calendar is explicitly validated through 2027, not guessed beyond it.
 """
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from math import isfinite
 from zoneinfo import ZoneInfo
 
@@ -13,6 +13,7 @@ from app.services.alpha_close_dates import session_cutoff_timestamp
 
 INCEPTION = date(2026, 9, 12)
 VALIDATED_THROUGH = date(2027, 12, 31)
+US_FORWARD_APPROVED_FROM = datetime(2026, 12, 27, tzinfo=timezone.utc)
 BENCHMARKS = {"IN": "^NSEI", "US": "^IXIC"}
 ZONES = {"IN": ZoneInfo("Asia/Kolkata"), "US": ZoneInfo("America/New_York")}
 HOLIDAYS = {
@@ -58,7 +59,27 @@ def positive_close(prices, symbol, day):
         return None
 
 
-def reconstruct(market, end, events, prices, *, final_holdings=None):
+def _parse_membership(market, events):
+    parsed = []
+    seen = set()
+    for event in events:
+        try:
+            stamp = datetime.fromisoformat(str(event["performed_at"]).replace("Z", "+00:00"))
+            eid, symbol, action = int(event["id"]), event["symbol"].upper(), event["action"]
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise ValueError("invalid_membership_event")
+        if stamp.tzinfo is None or eid in seen or not symbol.strip() or action not in {"ADD", "REMOVE"}:
+            raise ValueError("invalid_membership_event")
+        if stamp.astimezone(ZONES[market]).date() < INCEPTION:
+            raise ValueError("pre_inception_event")
+        seen.add(eid)
+        parsed.append((stamp, eid, symbol, action))
+    parsed.sort()
+    return parsed
+
+
+def reconstruct(market, end, events, prices, *, final_holdings=None,
+                start_session=None):
     """Calculate both portfolios using verified unadjusted close prices.
 
     Start at the first official session close (no hindsight). The original
@@ -72,25 +93,18 @@ def reconstruct(market, end, events, prices, *, final_holdings=None):
     This is an audit result, not a publication authorization.
     """
     sessions = expected_sessions(market, end)
+    if start_session is not None:
+        if market != "US" or start_session not in sessions:
+            raise ValueError("Invalid forward session")
+        sessions = [day for day in sessions if day >= start_session]
     benchmark = BENCHMARKS[market]
     blocked = lambda reason, **kw: {"market": market, "status": "blocked", "reason": reason, **kw}
     if len(sessions) < 2:
         return blocked("insufficient_calendar_sessions")
-    parsed = []
-    seen = set()
-    for event in events:
-        try:
-            stamp = datetime.fromisoformat(str(event["performed_at"]).replace("Z", "+00:00"))
-            eid, symbol, action = int(event["id"]), event["symbol"].upper(), event["action"]
-        except (KeyError, TypeError, ValueError, AttributeError):
-            return blocked("invalid_membership_event")
-        if stamp.tzinfo is None or eid in seen or not symbol.strip() or action not in {"ADD", "REMOVE"}:
-            return blocked("invalid_membership_event")
-        if stamp.astimezone(ZONES[market]).date() < INCEPTION:
-            return blocked("pre_inception_event")
-        seen.add(eid)
-        parsed.append((stamp, eid, symbol, action))
-    parsed.sort()
+    try:
+        parsed = _parse_membership(market, events)
+    except ValueError as exc:
+        return blocked(str(exc))
     missing = [d for d in sessions if positive_close(prices, benchmark, d) is None]
     missing_regular = [d for d in missing if d not in SPECIAL[market]]
     if missing_regular:
@@ -122,6 +136,8 @@ def reconstruct(market, end, events, prices, *, final_holdings=None):
             pointer += 1
         if not active:
             return blocked("empty_portfolio", date=day)
+        if start_session is not None and (len(active) != 15 or "CPRX" in active):
+            return blocked("invalid_forward_membership", date=day)
         membership[day] = frozenset(active)
     if pointer != len(parsed):
         return blocked("event_after_last_session")
@@ -163,6 +179,37 @@ def reconstruct(market, end, events, prices, *, final_holdings=None):
             "initial_holdings": sorted(original), "final_holdings": sorted(active),
             "price_basis": "unadjusted_close_price_return",
             "original": basket_result("original"), "rebalanced": basket_result("rebalanced")}
+
+
+def reconstruct_us_forward(end, events, prices, *, final_holdings=None):
+    """Fixed, separately labelled period after an actual post-approval CPRX exit.
+
+    Never use price availability to choose or move the baseline. The original
+    inception result remains incomplete; only the forward rebalanced basket
+    is eligible for publication.
+    """
+    meta = {"market": "US", "period": "verified-forward"}
+    blocked = lambda reason, **kw: {**meta, "status": "blocked", "reason": reason, **kw}
+    try:
+        parsed = _parse_membership("US", events)
+        sessions = expected_sessions("US", end)
+    except ValueError as exc:
+        return blocked(str(exc))
+    removal = next((e for e in parsed if e[0] >= US_FORWARD_APPROVED_FROM
+                    and e[2:] == ("CPRX", "REMOVE")), None)
+    if removal is None:
+        return blocked("awaiting_recorded_cprx_removal")
+    stamp, eid, _, _ = removal
+    meta.update(removal_event_id=eid, removal_at=stamp.isoformat())
+    anchor = next((day for day in sessions if session_close("US", day) >= stamp), None)
+    if anchor is None:
+        return blocked("awaiting_first_completed_close")
+    meta["baseline_date"] = anchor
+    if any(e > removal and e[2:] == ("CPRX", "ADD") for e in parsed):
+        return blocked("cprx_reintroduced")
+    result = reconstruct("US", end, events, prices, final_holdings=final_holdings,
+                         start_session=anchor)
+    return {**result, **meta}
 
 
 def audit_cached_market(market, now=None):
@@ -215,17 +262,23 @@ def audit_cached_market(market, now=None):
             if len(rows) < 1000:
                 break
             offset += 1000
-    return reconstruct(market, cutoff, events, prices, final_holdings=holdings)
+    result = reconstruct(market, cutoff, events, prices, final_holdings=holdings)
+    if market == "US":
+        result["forward"] = reconstruct_us_forward(cutoff, events, prices, final_holdings=holdings)
+    return result
 
 
 def summarize_audit(result):
     """Small read-only heartbeat; do not advertise provisional performance."""
     summary = {k: result[k] for k in ("market", "status", "reason", "start", "end",
-               "sessions", "daily_complete", "omitted_special_sessions", "missing_benchmark")
+               "sessions", "daily_complete", "omitted_special_sessions", "missing_benchmark",
+               "period", "baseline_date", "removal_event_id")
                if k in result}
     for name in ("original", "rebalanced"):
         if name in result:
             basket = result[name]
             summary[name] = {"status": basket["status"],
                              "missing_closes": sum(map(len, basket["missing_prices"].values()))}
+    if "forward" in result:
+        summary["forward"] = summarize_audit(result["forward"])
     return summary

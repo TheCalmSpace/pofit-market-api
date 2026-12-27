@@ -1,8 +1,8 @@
-"""Publish only approved, independently reconstructed cumulative India returns.
+"""Publish only approved, independently reconstructed Alpha price returns.
 
 The scheduler owns acquisition and audit. This read-only in-process snapshot
 keeps public requests fast and never exposes legacy portfolio_performance NAVs.
-US inception is invalid; it must not become a valid result by removing CPRX.
+US inception remains invalid; a separate US forward period may start after CPRX exits.
 """
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -59,15 +59,80 @@ def build_verified_report(market, result):
     }
 
 
+FORWARD_PERIOD = "verified-forward"
+FORWARD_LABEL = "Since verified CPRX-exit close (not since inception)"
+
+
+def build_us_forward_report(result):
+    """A separate forward series; never backfill or relabel inception."""
+    if (result.get("market") != "US" or result.get("period") != FORWARD_PERIOD
+            or result.get("status") != "audit_only" or result.get("daily_complete") is not True
+            or result.get("omitted_special_sessions") or result.get("sessions", 0) < 2
+            or result.get("price_basis") != "unadjusted_close_price_return"
+            or not result.get("baseline_date") or result.get("start") != result["baseline_date"]
+            or not result.get("end") or result["end"] <= result["start"]
+            or result.get("removal_event_id") is None):
+        return None
+    basket = result.get("rebalanced", {})
+    if basket.get("status") != "calculated":
+        return None
+    latest = basket.get("latest", {})
+    if latest.get("date") != result["end"] or latest.get("holdings_count") != 15:
+        return None
+    nav, benchmark = latest.get("portfolio_nav"), latest.get("benchmark_nav")
+    if not all(isinstance(v, (int, float)) and isfinite(v) and v > 0 for v in (nav, benchmark)):
+        return None
+    return {
+        "market": "US", "period": FORWARD_PERIOD, "period_label": FORWARD_LABEL,
+        "status": "available", "benchmark": BENCHMARKS["US"],
+        "portfolio_return": nav / 100 - 1, "benchmark_return": benchmark / 100 - 1,
+        "excess_return": (nav - benchmark) / 100, "alpha": nav - benchmark,
+        "portfolio_nav": nav, "benchmark_nav": benchmark, "holdings_count": 15,
+        "as_of": session_close("US", result["end"]).isoformat(),
+        "date_start": result["start"], "date_end": result["end"],
+        "baseline_date": result["baseline_date"], "removal_event_id": result["removal_event_id"],
+        "daily_complete": True, "omitted_special_sessions": [],
+        "price_basis": result["price_basis"], "verified_cumulative": True,
+        "reason": FORWARD_LABEL,
+    }
+
+
+def _pending_forward(result):
+    reasons = {
+        "awaiting_recorded_cprx_removal": "Waiting for the recorded CPRX removal in a completed trading session.",
+        "awaiting_first_completed_close": "Waiting for the first completed trading-session close after CPRX removal.",
+        "insufficient_calendar_sessions": "Waiting for a second completed trading-session close after the fixed baseline.",
+        "missing_benchmark_sessions": "Waiting for missing NASDAQ Composite closes in the fixed forward period.",
+        "cprx_reintroduced": "CPRX was reintroduced; forward performance is not valid.",
+        "invalid_forward_membership": "The forward portfolio does not have 15 eligible holdings at each close.",
+    }
+    reason = reasons.get(result.get("reason"),
+                         "Waiting for complete verified constituent and benchmark closes for the fixed forward period.")
+    return {
+        "market": "US", "period": FORWARD_PERIOD, "period_label": FORWARD_LABEL,
+        "status": "not_available", "benchmark": BENCHMARKS["US"],
+        "portfolio_return": None, "benchmark_return": None, "excess_return": None, "alpha": None,
+        "as_of": datetime.now(timezone.utc).isoformat(), "holdings_count": 0,
+        "reason": reason, "verified_cumulative": False,
+        "baseline_date": result.get("baseline_date"), "removal_event_id": result.get("removal_event_id"),
+    }
+
+
 def record_verified_audit(market, result):
     # Fail closed for a non-verified audit, rather than republish old/inaccurate NAV.
     _reports.pop(market, None)
+    if market == "US":
+        forward = result.get("forward", {}) if result.get("market") == "US" else {}
+        _reports["US:verified-forward"] = build_us_forward_report(forward) or _pending_forward(forward)
+        return
     report = build_verified_report(market, result)
     if report:
         _reports[market] = report
 
 
 def get_verified_report(market, period):
+    if market == "US" and period == FORWARD_PERIOD:
+        return deepcopy(_reports.get("US:verified-forward") or _pending_forward({}))
     if market == "IN" and period == "since-inception" and market in _reports:
         return deepcopy(_reports[market])
     reason = ("US inception performance is incomplete: the recorded CPRX holding "
