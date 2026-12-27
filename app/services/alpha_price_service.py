@@ -183,13 +183,14 @@ class AlphaPriceService:
         return None
 
     @staticmethod
-    def required_history_sessions(market, events, sessions):
+    def required_history_sessions(market, events, sessions, *, include_original=False):
         """Return close dates needed by historical membership, not today's holdings.
 
         A holding enters the close-based basket at the first completed session
         close after its event. A removed holding still needs its exit-session
         close for the preceding close-to-close interval. This only plans data
-        acquisition; it does not calculate or publish returns.
+        acquisition; it does not calculate or publish returns. When requested,
+        also keep the inception basket's closes after its members exit.
         """
         parsed = []
         for event in events:
@@ -199,6 +200,7 @@ class AlphaPriceService:
             parsed.append((stamp, int(event.get("id", 0)), event))
         parsed.sort(key=lambda row: (row[0], row[1]))
         active, required, pointer = set(), {}, 0
+        original = None
         for day in sorted(set(sessions)):
             close = datetime.fromisoformat(session_cutoff_timestamp(market, date.fromisoformat(day)))
             before = set(active)
@@ -210,7 +212,12 @@ class AlphaPriceService:
                 else:
                     active.discard(symbol)
                 pointer += 1
-            for symbol in before | active:
+            if original is None and active:
+                original = set(active)
+            needed = before | active
+            if include_original and original:
+                needed |= original
+            for symbol in needed:
                 required.setdefault(symbol, set()).add(day)
         return required
 
@@ -267,7 +274,7 @@ class AlphaPriceService:
                 market, session_cutoff_timestamp(market, date.fromisoformat(max(sessions))),
                 since=inception_timestamp(market),
             )
-            required = self.required_history_sessions(market, events, sessions)
+            required = self.required_history_sessions(market, events, sessions, include_original=True)
             if not required:
                 report["reason"] = "no_historical_membership"
                 return report

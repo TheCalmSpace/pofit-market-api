@@ -62,7 +62,9 @@ def test_recovery_acquires_only_missing_dates_without_legacy_nav_writes():
     assert result["covered"] == ["NEW", "OLD"] and result["missing"] == {}
     written = {c.args[0]: [p["date"] for p in c.args[1]]
                for c in service.price_service.store_prices.call_args_list}
-    assert written == {"^NSEI": days[:2], "OLD": [days[1]], "NEW": days[1:]}
+    # OLD stays in the original portfolio even after leaving the rebalanced basket.
+    # Its existing baseline close is not rewritten; the later two closes are new.
+    assert written == {"^NSEI": days[:2], "OLD": days[1:], "NEW": days[1:]}
     assert all(c.kwargs["source"] == "yahoo_alpha_daily" for c in service.price_service.store_prices.call_args_list)
 
 
