@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import math
 from typing import Any, Dict, Optional
 
@@ -267,6 +267,9 @@ class MarketDataService:
         cached = cached if isinstance(cached, dict) else {}
         history = self._recover_reported_growth_history(cached.get("financial_history_json"), history)
         old_score = cached.get("score_json")
+        previous_quote = cached.get("quote_json")
+        new_quote = to_dict(quote)
+        selected_quote = self._select_quote(new_quote, previous_quote)
         refresh_reason = None
         if not required_financial_data_available:
             refresh_reason = f"Financial snapshot incomplete: financials={financials.data_status}, history={history.data_status}"
@@ -274,8 +277,14 @@ class MarketDataService:
               and self._loses_growth_history(cached.get("financial_history_json"), to_dict(history))):
             refresh_reason = "Provider growth history coverage regressed"
         if refresh_reason and isinstance(old_score, dict) and old_score.get("overall_score") is not None:
-            # Keep the last verified score and timestamps if recovery cannot
-            # identify a reliable same-period value. Never fabricate freshness.
+            # A financial coverage gap is not a price coverage gap. Store a
+            # genuinely newer, timestamped quote without changing financial
+            # or score timestamps, eligibility, or the existing score.
+            incoming_time = self._verified_quote_time(new_quote)
+            previous_time = self._verified_quote_time(previous_quote)
+            if incoming_time is not None and (previous_time is None or incoming_time > previous_time):
+                self.stock_data_repo.save(symbol, {"quote_json": new_quote})
+                cached = {**cached, "quote_json": new_quote}
             return {**cached, "refresh_status": "incomplete", "refresh_reason": refresh_reason}
 
         metrics = None
@@ -289,7 +298,7 @@ class MarketDataService:
             score_calculated_at = datetime.utcnow().isoformat()
 
         payload = {
-            "quote_json": to_dict(quote),
+            "quote_json": selected_quote,
             "metrics_json": to_dict(metrics) if metrics else None,
             "score_json": to_dict(score) if score else None,
             "eligibility_json": to_dict(eligibility),
@@ -310,6 +319,26 @@ class MarketDataService:
         if refresh_reason:
             return {**payload, "refresh_status": "incomplete", "refresh_reason": refresh_reason}
         return payload
+
+    @staticmethod
+    def _verified_quote_time(quote):
+        if not isinstance(quote, dict):
+            return None
+        price = quote.get("current_price")
+        if (not isinstance(price, (int, float)) or isinstance(price, bool)
+                or not math.isfinite(price) or price <= 0):
+            return None
+        timestamp = parse_market_timestamp(quote.get("market_timestamp"))
+        return timestamp if timestamp and timestamp <= datetime.now(timezone.utc) else None
+
+    @classmethod
+    def _select_quote(cls, incoming, previous):
+        """A full financial refresh must not downgrade an already dated quote."""
+        old_time = cls._verified_quote_time(previous)
+        new_time = cls._verified_quote_time(incoming)
+        if old_time is not None and (new_time is None or new_time < old_time):
+            return previous
+        return incoming
 
     @staticmethod
     def _recover_reported_growth_history(previous: Any, current: FinancialHistoryResponse) -> FinancialHistoryResponse:

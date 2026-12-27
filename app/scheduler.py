@@ -187,17 +187,23 @@ def sync_nse_universe():
 def refresh_scores():
 	global _score_heartbeat
 	run_status = "failed"
+	run_usage = None
 	try:
 		report = ScoreRefreshWorker().run_multiple_batches()
+		run_usage = {
+			"requests": report.get("requests", 0),
+			"response_bytes": report.get("response_bytes", 0),
+			"boundary_pauses": report.get("boundary_pauses", 0),
+		}
 		if report["budget_exhausted"]:
 			run_status = "budget_paused"
 		elif report["total_success"]:
 			run_status = "progress"
 		elif not report["total_processed"]:
 			run_status = "idle"
-		logger.info("Score refresh: processed=%s success=%s failed=%s budget_paused=%s",
+		logger.info("Score refresh: processed=%s success=%s failed=%s budget_paused=%s usage=%s",
 			report["total_processed"], report["total_success"],
-			report["total_failed"], report["budget_exhausted"])
+			report["total_failed"], report["budget_exhausted"], run_usage)
 	except Exception:
 		logger.exception("Score refresh failed")
 	finally:
@@ -205,6 +211,8 @@ def refresh_scores():
 			"score_run_at": datetime.now(timezone.utc).isoformat(),
 			"score_run_status": run_status,
 		}
+		if run_usage is not None:
+			_score_heartbeat["score_run_usage"] = run_usage
 
 
 def automation_status():
@@ -217,6 +225,8 @@ def automation_status():
 		"score_run_at": _score_heartbeat.get("score_run_at"),
 		"score_run_status": _score_heartbeat.get("score_run_status"),
 	}
+	if "score_run_usage" in _score_heartbeat:
+		result["score_run_usage"] = dict(_score_heartbeat["score_run_usage"])
 	if _alpha_audit_heartbeat:
 		result["alpha_audits"] = dict(_alpha_audit_heartbeat)
 	return result
