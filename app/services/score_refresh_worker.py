@@ -32,6 +32,64 @@ def _queue_table_exists() -> bool:
         return False
 
 
+def _fair_due_rows(rows, country_by_symbol, alpha_symbols, now, attempted, limit):
+    """Select due jobs from both active markets, without additional API scans.
+
+    Each market retains its oldest-first ordering. General jobs alternate
+    across IN/US (starting with the least recently attempted market), while
+    Alpha jobs remain interleaved with general work. The claim still checks
+    due status atomically in the database.
+    """
+    def time_value(value):
+        if not value:
+            return datetime.min.replace(tzinfo=timezone.utc)
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+    alpha = set(alpha_symbols)
+    groups = {"IN": [], "US": [], "OTHER": []}
+    priority = []
+    recent = {market: datetime.min.replace(tzinfo=timezone.utc) for market in groups}
+    for row in rows:
+        symbol = row["symbol"]
+        if symbol not in country_by_symbol:
+            continue
+        market = country_by_symbol[symbol]
+        market = market if market in groups else "OTHER"
+        if symbol not in alpha:
+            recent[market] = max(recent[market], time_value(row.get("last_attempt_at")))
+        if (symbol in attempted or row.get("status", "pending") not in {"pending", "failed", "completed"}
+                or time_value(row.get("next_retry_at")) > now):
+            continue
+        (priority if symbol in alpha else groups[market]).append(row)
+
+    def key(row):
+        return (time_value(row.get("last_attempt_at")), row["priority"] if row.get("priority") is not None else 5,
+                time_value(row.get("created_at")), row["symbol"])
+
+    priority.sort(key=key)
+    for group in groups.values():
+        group.sort(key=key)
+    markets = sorted(("IN", "US"), key=lambda market: (recent[market], market))
+    general = []
+    for i in range(max(len(groups["IN"]), len(groups["US"]))):
+        for market in markets:
+            if i < len(groups[market]):
+                general.append(groups[market][i])
+        if len(general) >= limit:
+            break
+    general.extend(groups["OTHER"][:limit])
+    ordered = []
+    for i in range(max(len(priority), len(general))):
+        if i < len(priority):
+            ordered.append(priority[i])
+        if i < len(general):
+            ordered.append(general[i])
+        if len(ordered) >= limit:
+            break
+    return ordered[:limit]
+
+
 class ScoreRefreshWorker:
     def __init__(self) -> None:
         self.market_service = MarketDataService()
@@ -39,6 +97,9 @@ class ScoreRefreshWorker:
         self.worker_id = str(uuid4())
         self._attempts = {}
         self.priority_symbols = []
+        self._queue_rows = None
+        self._active_countries = {}
+        self._attempted_in_run = set()
 
     def recover_abandoned_locks(self) -> int:
         if not self.use_queue:
@@ -75,31 +136,46 @@ class ScoreRefreshWorker:
             for row in AlphaPortfolioRepository().get_all(market)
             if row.get("symbol")
         ))
-        def paged_symbols(table, active=False):
-            symbols = set()
+        def paged_rows(table, fields, active=False):
+            rows_by_symbol = {}
             offset = 0
             while True:
-                query = supabase.table(table).select("symbol").order("symbol")
+                query = supabase.table(table).select(fields).order("symbol")
                 if active:
                     query = query.eq("is_active", True)
                 rows = query.range(offset, offset + 999).execute().data or []
-                symbols.update(row["symbol"] for row in rows)
+                rows_by_symbol.update((row["symbol"], row) for row in rows)
                 if len(rows) < 1000:
-                    return symbols
+                    return rows_by_symbol
                 offset += 1000
 
-        existing = paged_symbols("score_refresh_queue")
-        active = paged_symbols("stocks", active=True)
-        missing = sorted(active - existing)
+        existing = paged_rows("score_refresh_queue",
+            "symbol,attempts,status,priority,last_attempt_at,next_retry_at,created_at")
+        active = paged_rows("stocks", "symbol,country", active=True)
+        missing = sorted(active.keys() - existing.keys())
         for batch in batched(missing, 200):
             supabase.table("score_refresh_queue").upsert(
                 [{"symbol": symbol} for symbol in batch],
                 on_conflict="symbol", ignore_duplicates=True, returning="minimal",
             ).execute()
+        now = datetime.now(timezone.utc).isoformat()
+        for symbol in missing:
+            existing[symbol] = {"symbol": symbol, "status": "pending", "attempts": 0,
+                                "priority": 5, "created_at": now}
+        self._queue_rows = existing
+        self._active_countries = {symbol: row.get("country") or "OTHER"
+                                  for symbol, row in active.items()}
+        self._attempted_in_run.clear()
         logger.info("Score queue: %d active, %d enrolled, %d Alpha priorities",
                     len(active), len(missing), len(self.priority_symbols))
 
     def _get_pending_from_queue(self, limit: int) -> List[str]:
+        if self._queue_rows is not None:
+            selected = _fair_due_rows(self._queue_rows.values(), self._active_countries,
+                                      self.priority_symbols, datetime.now(timezone.utc),
+                                      self._attempted_in_run, limit)
+            self._attempts = {row["symbol"]: row.get("attempts") or 0 for row in selected}
+            return list(self._attempts)
         cutoff = datetime.now(timezone.utc).isoformat()
 
         def due():
@@ -204,8 +280,11 @@ class ScoreRefreshWorker:
         run_limit_reached = False
         errors = []
         for symbol in symbols:
+            self._attempted_in_run.add(symbol)
             if not self._claim_job(symbol):
                 continue
+            if self._queue_rows is not None and symbol in self._queue_rows:
+                self._queue_rows[symbol]["last_attempt_at"] = datetime.now(timezone.utc).isoformat()
             processed += 1
             try:
                 stock = self.market_service.refresh_stock(symbol)
@@ -274,8 +353,8 @@ class ScoreRefreshWorker:
         batches = 0
         budget_exhausted = False
         operation_pauses = 0
-        self.prepare_queue()
         self.recover_abandoned_locks()
+        self.prepare_queue()
         while batches < MAX_BATCHES and (time.monotonic() - start_time) < MAX_RUNTIME_SECONDS:
             batch = self.run_batch()
             budget_exhausted = batch.get("budget_exhausted", False)
