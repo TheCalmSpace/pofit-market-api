@@ -11,10 +11,13 @@ MARKET_CLOSE = {
 }
 
 
+US_EARLY_CLOSE_DATES = {date(2026, 11, 27), date(2026, 12, 24), date(2027, 11, 26)}
+
+
 def session_cutoff_timestamp(market: str, day):
     zone, _ = MARKET_CLOSE[market]
-    # Actual regular-session close, rather than the provider readiness cutoff.
-    close = time(15, 30) if market == "IN" else time(16, 0)
+    # Actual session close, including published US half-days.
+    close = time(15, 30) if market == "IN" else time(13, 0) if day in US_EARLY_CLOSE_DATES else time(16, 0)
     return datetime.combine(day, close, tzinfo=ZoneInfo(zone)).isoformat()
 
 

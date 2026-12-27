@@ -9,6 +9,7 @@ from app.services.daily_top_picks_service import DailyTopPicksService
 from app.services.automation_mode import coordinated_automation
 from app.services.score_refresh_worker import ScoreRefreshWorker
 from app.services.alpha_price_service import AlphaPriceService
+from app.services.alpha_verified_reconstruction import audit_cached_market, summarize_audit
 from app.services.alpha_portfolio_service import AlphaPortfolioService
 from app.services.market_data_service import MarketDataService
 from app.services.performance_service import PerformanceService
@@ -23,6 +24,7 @@ scheduler = BackgroundScheduler(
 _scheduler = scheduler
 _scheduler_started = False
 _score_heartbeat = {}
+_alpha_audit_heartbeat = {}
 logger = logging.getLogger(__name__)
 
 INGESTION_HOUR = int(os.getenv("STOCK_DATA_INGESTION_HOUR", "6"))
@@ -205,16 +207,23 @@ def refresh_scores():
 def automation_status():
 	"""Minimal operational heartbeat; no secrets or database reads."""
 	running = bool(scheduler.running)
-	return {
+	result = {
 		"owner": "oracle" if coordinated_automation() else "legacy",
 		"scheduler_running": running,
 		"score_job_registered": running and scheduler.get_job("score_refresh") is not None,
 		"score_run_at": _score_heartbeat.get("score_run_at"),
 		"score_run_status": _score_heartbeat.get("score_run_status"),
 	}
+	if _alpha_audit_heartbeat:
+		result["alpha_audits"] = dict(_alpha_audit_heartbeat)
+	return result
 
 
 def refresh_alpha_prices(market: str):
+	_refresh_and_audit_alpha_prices(market)
+
+
+def _refresh_and_audit_alpha_prices(market: str):
 	try:
 		report, recovery = AlphaPriceService().refresh_market_prices(market)
 		logger.info("Alpha close prices %s: %s", market, report)
@@ -222,6 +231,16 @@ def refresh_alpha_prices(market: str):
 			logger.info("Alpha historical coverage %s: %s", market, recovery)
 	except Exception:
 		logger.exception("Alpha close-price refresh failed for %s", market)
+	# Audit the persisted closes after acquisition, even if the provider failed.
+	# No legacy NAV reads/writes, and no additional market-data requests.
+	try:
+		audit = summarize_audit(audit_cached_market(market))
+	except Exception:
+		logger.exception("Alpha cached-price audit failed for %s", market)
+		audit = {"market": market, "status": "failed", "reason": "cache_audit_error"}
+	audit["checked_at"] = datetime.now(timezone.utc).isoformat()
+	_alpha_audit_heartbeat[market] = audit
+	logger.info("Alpha cached-price audit %s: %s", market, audit)
 
 
 def start_scheduler():
