@@ -10,7 +10,8 @@ from requests import Session as RequestsSession
 
 from app.services.yahoo_service import YahooService
 from app.services.egress_errors import EgressLimitError, RunEgressLimitError
-from app.services.yahoo_run_scope import yahoo_run
+from app.services.yahoo_run_scope import yahoo_run, has_priority_market_data
+from app.services.automation_mode import coordinated_automation
 
 
 DAILY_BUDGET_DB = (
@@ -23,8 +24,8 @@ DAILY_BUDGET_DB = (
 # NOTE: The ledger lives in the host's temporary directory. The limit applies
 # only to traffic coordinated through that ledger on that host. It does NOT
 # guarantee a global 100 MB ceiling across independent hosts or replicas.
-PROJECT_DAILY_EGRESS_BYTES = int(os.getenv("POFIT_DAILY_EGRESS_BYTES", "80000000"))
 PROJECT_ABSOLUTE_EGRESS_CEILING = 100_000_000
+PROJECT_DAILY_EGRESS_BYTES = min(PROJECT_ABSOLUTE_EGRESS_CEILING, int(os.getenv("POFIT_DAILY_EGRESS_BYTES", "80000000")))
 PROJECT_DAILY_REQUESTS = int(os.getenv("POFIT_DAILY_REQUEST_LIMIT", "3000"))
 
 # Per-run caps for the shared sessions (conservative to leave room for concurrent users).
@@ -49,11 +50,15 @@ class EgressBudget:
         max_daily_bytes: int,
         max_daily_requests: int,
         request_overhead_bytes: int = 16_384,
+        priority_reserve_bytes: int = 0,
+        priority_reserve_requests: int = 0,
     ) -> None:
         self.db_path = db_path
         self.max_daily_bytes = max_daily_bytes
         self.max_daily_requests = max_daily_requests
         self.request_overhead_bytes = request_overhead_bytes
+        self.priority_reserve_bytes = max(0, min(priority_reserve_bytes, max_daily_bytes))
+        self.priority_reserve_requests = max(0, min(priority_reserve_requests, max_daily_requests))
         self._ensure_schema()
 
     def _ensure_schema(self) -> None:
@@ -83,7 +88,7 @@ class EgressBudget:
             ) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
-                    "DELETE FROM egress_daily WHERE day < date(?, '-7 days')",
+                    "DELETE FROM egress_daily WHERE day < date(?, '-40 days')",
                     (today,),
                 )
                 row = connection.execute(
@@ -93,6 +98,9 @@ class EgressBudget:
                 used_bytes, request_count = row or (0, 0)
                 remaining_bytes = self.max_daily_bytes - used_bytes
                 remaining_requests = self.max_daily_requests - request_count
+                if not has_priority_market_data():
+                    remaining_bytes -= self.priority_reserve_bytes
+                    remaining_requests -= self.priority_reserve_requests
                 body_budget = min(
                     run_remaining,
                     remaining_bytes - self.request_overhead_bytes,
@@ -104,12 +112,12 @@ class EgressBudget:
                 if req_budget <= 0:
                     connection.rollback()
                     raise EgressLimitError(
-                        "Daily request budget exhausted; refusing request before network access."
+                        "Daily request budget exhausted or protected Alpha headroom reached; refusing request before network access."
                     )
                 if body_budget <= 0:
                     connection.rollback()
                     raise EgressLimitError(
-                        "Daily byte budget exhausted; refusing request before network access."
+                        "Daily byte budget exhausted or protected Alpha headroom reached; refusing request before network access."
                     )
                 connection.execute(
                     "INSERT INTO egress_daily "
@@ -158,16 +166,58 @@ class EgressBudget:
 _SHARED_BUDGET: Optional["EgressBudget"] = None
 
 
+def protected_alpha_headroom():
+    if coordinated_automation() and os.getenv("GITHUB_ACTIONS") != "true":
+        return (max(0, min(15_000_000, PROJECT_DAILY_EGRESS_BYTES // 5)),
+                max(0, min(250, PROJECT_DAILY_REQUESTS // 10)))
+    return 0, 0
+
+
 def get_shared_budget() -> "EgressBudget":
     """Return the process-wide shared EgressBudget."""
     global _SHARED_BUDGET
     if _SHARED_BUDGET is None:
+        # GitHub's isolated fallback has no Alpha price job. On the Oracle
+        # host, reserve headroom inside the same atomic ledger, never above it.
+        protected_bytes, protected_requests = protected_alpha_headroom()
         _SHARED_BUDGET = EgressBudget(
             db_path=DAILY_BUDGET_DB,
             max_daily_bytes=PROJECT_DAILY_EGRESS_BYTES,
             max_daily_requests=PROJECT_DAILY_REQUESTS,
+            priority_reserve_bytes=protected_bytes,
+            priority_reserve_requests=protected_requests,
         )
     return _SHARED_BUDGET
+
+
+def ledger_usage(path=None):
+    """Read-only local acquisition accounting, not cloud-provider billing."""
+    path = DAILY_BUDGET_DB if path is None else Path(path)
+    today = datetime.now(timezone.utc).date().isoformat()
+    month_start = today[:7] + "-01"
+    protected_bytes, protected_requests = protected_alpha_headroom()
+    base = {"scope": "local_provider_ledger", "utc_day": today,
+            "daily_byte_limit": PROJECT_DAILY_EGRESS_BYTES,
+            "daily_request_limit": PROJECT_DAILY_REQUESTS,
+            "alpha_reserved_bytes": protected_bytes,
+            "alpha_reserved_requests": protected_requests}
+    if not path.exists():
+        return {**base, "status": "missing"}
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.2) as conn:
+            daily = conn.execute(
+                "SELECT used_bytes, request_count FROM egress_daily WHERE day=?", (today,)
+            ).fetchone() or (0, 0)
+            month = conn.execute(
+                "SELECT COALESCE(SUM(used_bytes),0), COALESCE(SUM(request_count),0), COUNT(*), MIN(day) "
+                "FROM egress_daily WHERE day BETWEEN ? AND ?", (month_start, today)
+            ).fetchone()
+        return {**base, "status": "available", "today_accounted_bytes": daily[0],
+                "today_requests": daily[1], "month_accounted_bytes": month[0],
+                "month_requests": month[1], "days_with_records": month[2],
+                "earliest_month_record": month[3]}
+    except sqlite3.Error:
+        return {**base, "status": "unavailable"}
 
 
 class BoundedSessionMixin:

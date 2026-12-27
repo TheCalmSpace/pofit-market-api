@@ -35,3 +35,21 @@ def bounded_yahoo_run(fn):
         with yahoo_run():
             return fn(*args, **kwargs)
     return wrapped
+
+
+
+_priority_market_data = ContextVar("priority_market_data", default=False)
+
+
+@contextmanager
+def priority_market_data():
+    """Only scheduled Alpha acquisition may spend its protected headroom."""
+    token = _priority_market_data.set(True)
+    try:
+        yield
+    finally:
+        _priority_market_data.reset(token)
+
+
+def has_priority_market_data():
+    return _priority_market_data.get()
