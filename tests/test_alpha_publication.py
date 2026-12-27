@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.scheduler import generate_india
 from app.services import alpha_verified_reporting as reporting
 from app.services.alpha_membership_audit import membership_audit
 from app.services.alpha_verified_reconstruction import reconstruct, expected_sessions
@@ -101,7 +102,8 @@ def test_coordinated_scheduler_uses_atomic_reconciliation():
         picks = [{"symbol": f"A{i}"} for i in range(15)]
         daily.return_value.generate_country.return_value = picks
         alpha.return_value.audit_membership.return_value = {"consistent": True}
-        scheduler.generate_india()
+        # The function imported at collection time is tested with all writers mocked.
+        generate_india()
         alpha.return_value.reconcile_verified_market.assert_called_once_with("IN", picks)
         alpha.return_value.reconcile_market.assert_not_called()
         legacy.assert_not_called()
