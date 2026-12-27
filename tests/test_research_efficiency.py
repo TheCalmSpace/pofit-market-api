@@ -2,7 +2,7 @@
 from collections import OrderedDict
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from fastapi import BackgroundTasks
@@ -92,14 +92,11 @@ def test_cold_quote_still_fetches_and_returns_current_price():
 
 @pytest.mark.parametrize("reported_price,expected", [(100.0, True), (101.0, False), (None, False)])
 def test_yahoo_quote_timestamp_is_attached_only_to_matching_price(reported_price, expected):
-    provider = YahooService.__new__(YahooService)
     timestamp = datetime(2026, 12, 24, 10, tzinfo=timezone.utc)
     info = {
         "currentPrice": 100.0, "regularMarketPrice": reported_price,
         "regularMarketTime": int(timestamp.timestamp()), "longName": "ABC",
     }
-    with (patch.object(provider, "_get_info", return_value=info),
-          patch.object(provider, "_get_fast_info", return_value={})):
-        response = provider.get_quote("ABC", _ticker=MagicMock())
-    assert response.current_price == 100.0
-    assert response.market_timestamp == (timestamp.isoformat() if expected else None)
+    assert YahooService._market_timestamp_for_quote(info, 100.0) == (
+        timestamp.isoformat() if expected else None
+    )

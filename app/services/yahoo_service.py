@@ -181,15 +181,9 @@ class YahooService:
         if current_price is None:
             raise SymbolNotFoundError(normalized_symbol)
 
-        # A provider timestamp is valid only for the corresponding market price.
-        regular_price = self._first_number(info.get("regularMarketPrice"))
-        timestamp = None
-        if regular_price is not None and math.isclose(current_price, regular_price, rel_tol=1e-9):
-            timestamp = parse_market_timestamp(info.get("regularMarketTime"))
-
         return QuoteResponse(
     symbol=normalized_symbol,
-    market_timestamp=timestamp.isoformat() if timestamp else None,
+    market_timestamp=self._market_timestamp_for_quote(info, current_price),
     company_name=(
         self._first_string(
             info.get("longName"),
@@ -224,6 +218,15 @@ class YahooService:
         fast_info.get("average_volume"),
     ),
       )
+
+    @classmethod
+    def _market_timestamp_for_quote(cls, info: Dict[str, Any], current_price: float) -> Optional[str]:
+        """Use a provider timestamp only when it belongs to the selected price."""
+        regular_price = cls._first_number(info.get("regularMarketPrice"))
+        if regular_price is None or not math.isclose(current_price, regular_price, rel_tol=1e-9):
+            return None
+        timestamp = parse_market_timestamp(info.get("regularMarketTime"))
+        return timestamp.isoformat() if timestamp else None
 
     @bounded_yahoo_run
     def search_symbols(self, query: str, max_results: int = 8) -> SearchResponse:
