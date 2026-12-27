@@ -11,6 +11,7 @@ from app.repositories.daily_top_picks_repository import (
 from app.repositories.stock_data_repository import StockDataRepository
 from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
 from app.services.market_data_service import MarketDataService
+from app.services.published_score import published_score
 from app.services.alpha_filter_service import AlphaFilterService
 from app.services.yahoo_service import (
     MarketDataUnavailableError,
@@ -190,9 +191,10 @@ class DailyTopPicksService:
                 if not eligible:
                     continue
 
-                score = payload.get("score_json")
+                score = published_score(payload)
 
-                if not score:
+                if score is None:
+                    self.logger.warning("Skipping %s: no verified v2 score; refusing mixed-version ranking", symbol)
                     continue
 
                 ranked.append(
@@ -345,3 +347,4 @@ class DailyTopPicksService:
             country=country,
             limit=limit,
         )
+

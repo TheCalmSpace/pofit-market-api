@@ -26,10 +26,11 @@ def score_payload(value):
         "eligibility_json": dict(ELIGIBLE),
         "score_json": {
             "overall_score": value,
-            "growth_score": 1.0,
-            "quality_score": 1.0,
-            "financial_strength_score": 1.0,
-            "valuation_score": 1.0,
+            "model_version": "v2",
+            "growth_score": value,
+            "quality_score": value,
+            "financial_strength_score": value,
+            "valuation_score": value,
         },
         "cache_status": "fresh",
         "updated_at": "2026-10-01T00:00:00",
@@ -208,3 +209,25 @@ class TestEligibilityIsUnchanged:
         rows = service.generate_country("IN", refresh_budget=0, quote_refresh_budget=0)
 
         assert [r["symbol"] for r in rows] == ["S000"]
+
+
+
+def test_ranking_projects_v1_and_rejects_mismatched_legacy_scores():
+    legacy = score_payload(50.0)
+    legacy["score_json"].update(model_version="v1", growth_score=100.0, overall_score=65.0)
+    legacy["metrics_json"] = {"growth": {"revenue_cagr_3y": 50}}
+    broken = score_payload(99.0)
+    broken["score_json"]["model_version"] = "v1"
+    broken["metrics_json"] = {"growth": {"revenue_cagr_3y": 1}}
+    service, _ = build_service(3, cached=[
+        {"symbol": "S000", **legacy},
+        {"symbol": "S001", **score_payload(64.0)},
+        {"symbol": "S002", **broken},
+    ])
+    ranked = service.generate_country("IN", refresh_budget=0, quote_refresh_budget=0)
+    assert [row["symbol"] for row in ranked] == ["S001", "S000"]
+    assert ranked[1]["overall_score"] == 63.5
+    assert ranked[1]["growth_score"] == 95
+    service.market.refresh_stock.assert_not_called()
+    service.market.refresh_quote.assert_not_called()
+    assert legacy["score_json"]["overall_score"] == 65

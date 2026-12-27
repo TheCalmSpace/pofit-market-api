@@ -154,7 +154,7 @@ class StockDataRepository:
     ) -> List[Dict[str, Any]]:
         """Return cached stock_data for multiple symbols for Top Picks.
 
-        Selects only: symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at
+        Selects only: symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at, metrics_json
 
         Symbols are requested in batches of `SYMBOL_BATCH_SIZE`. A single
         request covering the whole universe builds an `or=(symbol.eq.X,...)`
@@ -177,7 +177,7 @@ class StockDataRepository:
 
             result = (
                 supabase.table("stock_data")
-                .select("symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at")
+                .select("symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at, metrics_json")
                 .or_(or_filter)
                 .execute()
             )
@@ -256,11 +256,11 @@ class StockDataRepository:
     def get_for_top_picks(self, symbol: str) -> Optional[Dict[str, Any]]:
         """Return cached stock_data for a single symbol for Top Picks.
 
-        Selects only: symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at
+        Selects only: symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at, metrics_json
         """
         result = (
             supabase.table("stock_data")
-            .select("symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at")
+            .select("symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at, metrics_json")
             .eq("symbol", symbol.upper())
             .limit(1)
             .execute()

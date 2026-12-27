@@ -6,6 +6,7 @@ from app.models.score import ScoreResponse
 from app.repositories.stock_data_repository import StockDataRepository
 from app.services.data_quality import DataQualityAssessor
 from app.services.growth_coverage import growth_coverage
+from app.services.published_score import published_score
 from app.services.data_quality_gate import DataQualityGate
 from app.services.market_data_service import MarketDataService
 from app.services.yahoo_service import (
@@ -157,6 +158,16 @@ def _annotate_growth(response, cached):
     if timestamp is None:
         response.calculated_at = None
         response.data_as_of = None
+    # Derive the same version as the scheduled ranking from the verified
+    # source components. Preserve source timestamps and stale status.
+    projected = published_score(cached)
+    if projected is not None:
+        response.overall_score = projected["overall_score"]
+        response.grade = projected["grade"]
+        response.growth_score = projected["growth_score"]
+        response.model_version = projected["model_version"]
+        if response.summary is not None and isinstance(projected.get("summary"), dict):
+            response.summary.growth = projected["summary"]["growth"]
     coverage = growth_coverage((cached or {}).get("metrics_json"))
     response.growth_input_status = coverage["growth_input_status"]
     response.growth_input_count = coverage["growth_input_count"]
@@ -169,3 +180,4 @@ def _annotate_growth(response, cached):
             response.summary.growth = "Unavailable"
         response.unavailable_metrics = list(dict.fromkeys([*response.unavailable_metrics, "growth_score_inputs"]))
     return response
+
