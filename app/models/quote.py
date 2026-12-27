@@ -28,6 +28,9 @@ class AlphaPerformanceReportResponse(BaseModel):
 	date_start: Optional[str] = None
 	date_end: Optional[str] = None
 	verified_cumulative: Optional[bool] = None
+	baseline_date: Optional[str] = None
+	removal_event_id: Optional[int] = None
+	period_label: Optional[str] = None
 	daily_complete: Optional[bool] = None
 	omitted_special_sessions: Optional[List[str]] = None
 	price_basis: Optional[str] = None
