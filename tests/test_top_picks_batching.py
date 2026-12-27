@@ -250,7 +250,7 @@ class TestStockDataRepositoryTopPicksLookup:
         StockDataRepository().get_many_for_top_picks(["RELIANCE"])
 
         assert selected == [
-            "symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at"
+            "symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at, metrics_json"
         ]
 
 
@@ -279,3 +279,4 @@ def test_prospective_alpha_entries_get_quote_budget_before_existing_holdings():
     assert [r["symbol"] for r in ranking] == [f"S{i:02}" for i in range(20)]
     assert sorted(r["symbol"] for r in ordered) == sorted(r["symbol"] for r in ranking)
     assert ordered[-1]["symbol"] == "S19"
+

@@ -256,10 +256,11 @@ class TestAuthenticatedProductRoutes:
                 "eligibility_json": {"financials_complete": True},
                 "score_json": {
                     "overall_score": float(50 - index),
-                    "growth_score": 1,
-                    "quality_score": 1,
-                    "financial_strength_score": 1,
-                    "valuation_score": 1,
+                    "model_version": "v2",
+                    "growth_score": float(50 - index),
+                    "quality_score": float(50 - index),
+                    "financial_strength_score": float(50 - index),
+                    "valuation_score": float(50 - index),
                 },
             }
             for index in range(50)
@@ -717,3 +718,4 @@ class TestDataCoverage:
         assert not YahooService._is_transient_provider_error(
             Exception("possibly delisted: no price data found")
         )
+

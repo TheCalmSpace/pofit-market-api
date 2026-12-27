@@ -4,6 +4,7 @@ import math
 
 from app.utils.market_timestamp import parse_market_timestamp
 from app.services.growth_coverage import growth_coverage
+from app.services.published_score import published_score
 
 SCORE_FIELDS = (
     "overall_score", "growth_score", "quality_score",
@@ -18,7 +19,7 @@ def with_latest_scores(holdings, cached_rows, now=None):
     for holding in holdings:
         row = dict(holding)
         latest = cached.get(str(row.get("symbol", "")).upper(), {})
-        score = latest.get("score_json")
+        score = published_score(latest) or latest.get("score_json")
         timestamp = parse_market_timestamp(latest.get("score_calculated_at"))
         # The producer writes naive UTC ISO strings. Legacy score timestamps
         # may therefore have no offset, but quote timestamps must not use this fallback.
@@ -38,6 +39,7 @@ def with_latest_scores(holdings, cached_rows, now=None):
         )
         if valid and timestamp is not None and timestamp <= now:
             row.update({field: score[field] for field in SCORE_FIELDS})
+            row["score_model_version"] = score.get("model_version")
             row.update(growth_coverage(latest.get("metrics_json")))
             if row["growth_input_status"] == "missing":
                 row["growth_score"] = None
@@ -50,3 +52,4 @@ def with_latest_scores(holdings, cached_rows, now=None):
             row["score_status"] = "unverified"
         result.append(row)
     return result
+
