@@ -160,6 +160,7 @@ def _annotate_growth(response, cached):
     coverage = growth_coverage((cached or {}).get("metrics_json"))
     response.growth_input_status = coverage["growth_input_status"]
     response.growth_input_count = coverage["growth_input_count"]
+    response.growth_confidence = coverage["growth_confidence"]
     if coverage["growth_input_status"] == "missing":
         # Preserve the existing v1 total; do not display absent growth inputs
         # as a measured zero growth component on any public research page.

@@ -3,6 +3,7 @@ import os
 from typing import Any, Dict, List, Optional, Set
 
 from app.services.yahoo_run_scope import bounded_yahoo_run
+from app.services.egress_errors import EgressLimitError
 from app.repositories.stock_repository import StockRepository
 from app.repositories.daily_top_picks_repository import (
     DailyTopPicksRepository,
@@ -32,6 +33,17 @@ from app.services.yahoo_service import (
 #     that can actually enter the portfolio carries a current price.
 REFRESH_BUDGET = int(os.getenv("TOP_PICKS_REFRESH_BUDGET", "40"))
 QUOTE_REFRESH_BUDGET = int(os.getenv("TOP_PICKS_QUOTE_REFRESH_BUDGET", "40"))
+
+
+def _quote_refresh_order(ranked, current_holdings):
+    """Spend the limited quote allowance on prospective Alpha entries first.
+
+    The verified rebalance demands a dated quote for every new member; retained
+    stocks do not need a new entry reference. Ranking itself is never changed.
+    """
+    entrants = [row for row in ranked[:15] if row["symbol"].upper() not in current_holdings]
+    entrant_symbols = {row["symbol"] for row in entrants}
+    return entrants + [row for row in ranked if row["symbol"] not in entrant_symbols]
 
 
 class DailyTopPicksService:
@@ -221,7 +233,7 @@ class DailyTopPicksService:
         # price and the served portfolio do not depend on a stale cache. This is
         # a quote-only update: it does not touch metrics or the score.
         quotes_used = 0
-        for stock in ranked[:quote_budget]:
+        for stock in _quote_refresh_order(ranked, current_holdings)[:quote_budget]:
             symbol = stock["symbol"]
             meta = stock_meta.get(symbol)
             if meta is None:
@@ -229,6 +241,9 @@ class DailyTopPicksService:
             try:
                 self.market.refresh_quote(symbol, stock=meta)
                 quotes_used += 1
+            except EgressLimitError as exc:
+                self.logger.info("Top Picks quote refresh paused for %s: %s", country, exc)
+                break
             except Exception as exc:
                 self.logger.warning("Quote refresh failed for %s: %s", symbol, exc)
 

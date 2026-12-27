@@ -26,6 +26,7 @@ class ScoreResponse(BaseModel):
     growth_score: Optional[float] = None
     growth_input_status: str = "unverified"
     growth_input_count: Optional[int] = None
+    growth_confidence: str = "unverified"
 
     quality_score: Optional[float] = None
 

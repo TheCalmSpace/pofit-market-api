@@ -153,7 +153,8 @@ def test_growth_coverage_distinguishes_missing_and_real_zero():
     assert growth_coverage(None)["growth_input_status"] == "unverified"
     assert growth_coverage({"growth": {}})["growth_input_status"] == "missing"
     result = growth_coverage({"growth": {"revenue_cagr_3y": 0}})
-    assert result == {"growth_input_status": "partial", "growth_input_count": 1}
+    assert result == {"growth_input_status": "partial", "growth_input_count": 1,
+                      "growth_confidence": "low"}
     assert growth_coverage({"growth": {"revenue_cagr_3y": 0, "eps_cagr_3y": -2,
         "free_cash_flow_cagr_3y": 3}})["growth_input_status"] == "available"
 
@@ -239,3 +240,14 @@ def test_coordinated_mode_does_not_publish_unverified_nav(monkeypatch):
     report = alpha.alpha_performance_report("US", "since-inception")
     assert report["status"] == "not_available"
     assert report["excess_return"] is None
+
+
+def test_growth_confidence_is_coverage_based_not_score_based():
+    from app.services.growth_coverage import growth_coverage
+
+    assert growth_coverage(None)["growth_confidence"] == "unverified"
+    assert growth_coverage({"growth": {}})["growth_confidence"] == "unavailable"
+    assert growth_coverage({"growth": {"revenue_cagr_3y": 100}})["growth_confidence"] == "low"
+    assert growth_coverage({"growth": {"revenue_cagr_3y": 0, "eps_cagr_3y": -10}})["growth_confidence"] == "moderate"
+    assert growth_coverage({"growth": {"revenue_cagr_3y": 0, "eps_cagr_3y": -10,
+                                      "free_cash_flow_cagr_3y": 5}})["growth_confidence"] == "high"
