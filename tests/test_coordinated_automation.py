@@ -25,8 +25,9 @@ def test_coordinated_scheduler_does_not_register_duplicate_ingestion():
     from app import scheduler
     fake = MagicMock()
     fake.running = False
-    with patch.object(scheduler, "scheduler", fake), patch.object(scheduler, "coordinated_automation", return_value=True), patch.object(scheduler, "_scheduler_started", False):
+    with patch.object(scheduler, "scheduler", fake), patch.object(scheduler, "coordinated_automation", return_value=True), patch.object(scheduler, "_scheduler_started", False), patch.object(scheduler, "_audit_alpha_from_cache") as warm:
         scheduler.start_scheduler()
+        assert [call.args for call in warm.call_args_list] == [("IN",), ("US",)]
     ids = {call.kwargs["id"] for call in fake.add_job.call_args_list}
     assert ids == {"score_refresh", "alpha_prices_in", "alpha_prices_us", "india_top_picks", "usa_top_picks"}
     jobs = {call.kwargs["id"]: call.kwargs for call in fake.add_job.call_args_list}

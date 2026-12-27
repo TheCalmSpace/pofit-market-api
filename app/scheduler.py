@@ -253,7 +253,11 @@ def _refresh_and_audit_alpha_prices(market: str):
 	except Exception:
 		logger.exception("Alpha close-price refresh failed for %s", market)
 	# Audit the persisted closes after acquisition, even if the provider failed.
-	# No legacy NAV reads/writes, and no additional market-data requests.
+	_audit_alpha_from_cache(market)
+
+
+def _audit_alpha_from_cache(market: str):
+	# No legacy NAV reads/writes and no market-data requests. Also used at startup.
 	try:
 		result = audit_cached_market(market)
 		record_verified_audit(market, result)
@@ -275,6 +279,10 @@ def start_scheduler():
 
 	coordinated = coordinated_automation()
 	if coordinated:
+		# Rehydrate the verified public report before serving traffic. A restart
+		# must not hide valid cached performance until the next provider job.
+		for market in ("IN", "US"):
+			_audit_alpha_from_cache(market)
 		# GitHub retains catalogue ownership. Oracle alone owns the score queue.
 		# No old NSE-only, full-research ingestion competes with that queue.
 		scheduler.add_job(refresh_scores, trigger="cron", hour="1,5,9,13,17,21",

@@ -168,3 +168,54 @@ def test_reconstructed_is_separate_from_actual_us_inception():
         assert official["reconstructed_inception"]["status"] == "blocked"
         reporting.record_verified_audit("US", official)
         assert alpha.performance("US")["reconstructed_inception"]["portfolio_return"] is None
+
+
+def test_restart_restores_verified_report_before_scheduler_starts():
+    from app import scheduler
+    from app.routers import alpha
+
+    fake = MagicMock()
+    fake.running = False
+    india = result_with_gap()
+    us = {"market": "US", "status": "blocked", "reason": "missing_closes"}
+    with patch.object(reporting, "_reports", {}), \
+            patch.object(scheduler, "scheduler", fake), \
+            patch.object(scheduler, "_scheduler_started", False), \
+            patch.object(scheduler, "_alpha_audit_heartbeat", {}), \
+            patch.object(scheduler, "coordinated_automation", return_value=True), \
+            patch.object(alpha, "coordinated_automation", return_value=True), \
+            patch.object(scheduler, "audit_cached_market", side_effect=[india, us]) as audit, \
+            patch.object(scheduler, "AlphaPriceService") as provider, \
+            patch.object(scheduler, "PerformanceService") as legacy:
+        # The process has no in-memory reports after restarting.
+        assert not reporting.get_verified_report("IN", "since-inception")["verified_cumulative"]
+        def check_before_start():
+            assert alpha.performance("IN")["verified_cumulative"]
+            assert alpha.performance("US")["portfolio_return"] is None
+        fake.start.side_effect = check_before_start
+        scheduler.start_scheduler()
+        assert [call.args for call in audit.call_args_list] == [("IN",), ("US",)]
+        assert scheduler._alpha_audit_heartbeat["IN"]["status"] == "audit_only"
+        fake.start.assert_called_once()
+        provider.assert_not_called()
+        legacy.assert_not_called()
+
+
+def test_startup_audit_error_does_not_stop_api_or_publish_unverified_values():
+    from app import scheduler
+
+    fake = MagicMock()
+    fake.running = False
+    with patch.object(reporting, "_reports", {}), \
+            patch.object(scheduler, "scheduler", fake), \
+            patch.object(scheduler, "_scheduler_started", False), \
+            patch.object(scheduler, "_alpha_audit_heartbeat", {}), \
+            patch.object(scheduler, "coordinated_automation", return_value=True), \
+            patch.object(scheduler, "audit_cached_market", side_effect=RuntimeError("database offline")), \
+            patch.object(scheduler, "AlphaPriceService") as provider:
+        scheduler.start_scheduler()
+        fake.start.assert_called_once()
+        assert reporting.get_verified_report("IN", "since-inception")["status"] == "not_available"
+        assert scheduler._alpha_audit_heartbeat["IN"]["reason"] == "cache_audit_error"
+        assert scheduler._alpha_audit_heartbeat["US"]["reason"] == "cache_audit_error"
+        provider.assert_not_called()
