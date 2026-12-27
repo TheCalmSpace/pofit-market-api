@@ -98,6 +98,13 @@ class AlphaPortfolioService:
         sessions = expected_sessions(market, completed_date_cutoff(market, now))
         if not sessions:
             raise ValueError("No completed Alpha session")
+        # Confirmed permanent exits get a vacancy-only repair before a normal
+        # rebalance. An unavailable reference/ranking defers the whole change;
+        # never silently discard a holding or immediately churn the replacement.
+        recovery = self.alpha_repo.recover_inactive(market, sessions[-1])
+        if recovery["status"] != "healthy":
+            self.logger.info("Alpha vacancy recovery %s: %s", market, recovery)
+            return len(current_symbols)
         # The RPC checks the latest ranking and official history again under
         # lock, then validates a provider-dated price for every new member.
         return self.alpha_repo.reconcile_verified(market, current_symbols, picked, sessions[-1])

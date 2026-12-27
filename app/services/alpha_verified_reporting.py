@@ -118,12 +118,49 @@ def _pending_forward(result):
     }
 
 
+RECONSTRUCTED_PERIOD = "reconstructed-inception"
+RECONSTRUCTED_LABEL = "Hypothetical original US basket excluding CPRX (not actual Alpha)"
+
+
+def build_reconstructed_report(result):
+    """Publish the independently verified counterfactual only under its own label."""
+    if (result.get("market") != "US" or result.get("period") != RECONSTRUCTED_PERIOD
+            or result.get("status") != "calculated" or result.get("hypothetical") is not True
+            or result.get("excluded_symbols") != ["CPRX"] or result.get("daily_complete") is not True
+            or result.get("price_basis") != "unadjusted_close_price_return"
+            or result.get("sessions", 0) < 2 or not result.get("start") or not result.get("end")
+            or result.get("holdings_count", 0) < 1
+            or result.get("initial_holdings_count") != result["holdings_count"] + 1):
+        return None
+    nav, benchmark = result.get("portfolio_nav"), result.get("benchmark_nav")
+    if not all(isinstance(v, (int, float)) and isfinite(v) and v > 0 for v in (nav, benchmark)):
+        return None
+    return {
+        "market": "US", "period": RECONSTRUCTED_PERIOD, "period_label": RECONSTRUCTED_LABEL,
+        "status": "available", "benchmark": BENCHMARKS["US"], "hypothetical": True,
+        "excluded_symbols": ["CPRX"], "portfolio_return": nav / 100 - 1,
+        "benchmark_return": benchmark / 100 - 1, "alpha": nav - benchmark,
+        "excess_return": (nav - benchmark) / 100, "portfolio_nav": nav,
+        "benchmark_nav": benchmark, "holdings_count": result["holdings_count"],
+        "as_of": session_close("US", result["end"]).isoformat(), "date_start": result["start"],
+        "date_end": result["end"], "daily_complete": True, "omitted_special_sessions": [],
+        "price_basis": result["price_basis"], "verified_cumulative": False,
+        "reason": "Counterfactual buy-and-hold of original valid constituents, equally weighted at inception. "
+                  "CPRX was excluded because it ceased trading before inception; no replacement was backdated.",
+        "coverage_warning": RECONSTRUCTED_LABEL,
+    }
+
+
 def record_verified_audit(market, result):
     # Fail closed for a non-verified audit, rather than republish old/inaccurate NAV.
     _reports.pop(market, None)
     if market == "US":
         forward = result.get("forward", {}) if result.get("market") == "US" else {}
         _reports["US:verified-forward"] = build_us_forward_report(forward) or _pending_forward(forward)
+        _reports.pop("US:reconstructed-inception", None)
+        hypothetical = build_reconstructed_report(result.get("reconstructed_inception", {}))
+        if hypothetical:
+            _reports["US:reconstructed-inception"] = hypothetical
         return
     report = build_verified_report(market, result)
     if report:
@@ -133,6 +170,15 @@ def record_verified_audit(market, result):
 def get_verified_report(market, period):
     if market == "US" and period == FORWARD_PERIOD:
         return deepcopy(_reports.get("US:verified-forward") or _pending_forward({}))
+    if market == "US" and period == RECONSTRUCTED_PERIOD:
+        return deepcopy(_reports.get("US:reconstructed-inception") or {
+            "market": "US", "period": RECONSTRUCTED_PERIOD, "period_label": RECONSTRUCTED_LABEL,
+            "status": "not_available", "benchmark": BENCHMARKS["US"], "hypothetical": True,
+            "excluded_symbols": ["CPRX"], "portfolio_return": None, "benchmark_return": None,
+            "alpha": None, "excess_return": None, "as_of": datetime.now(timezone.utc).isoformat(),
+            "holdings_count": 0, "reason": "Awaiting complete verified original-basket closes.",
+            "verified_cumulative": False,
+        })
     if market == "IN" and period == "since-inception" and market in _reports:
         return deepcopy(_reports[market])
     reason = ("US inception performance is incomplete: the recorded CPRX holding "

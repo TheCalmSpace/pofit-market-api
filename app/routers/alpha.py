@@ -63,7 +63,7 @@ def history(market: Optional[str] = None, limit: int = 200):
 
 
 def _public_performance_report(market: str, period: str) -> dict:
-    if coordinated_automation() or period == "verified-forward":
+    if coordinated_automation() or period in {"verified-forward", "reconstructed-inception"}:
         return get_verified_report(market, period)
     return PerformanceService().report_performance(market, period)
 
@@ -83,7 +83,7 @@ def _build_performance_summary(market: str, period: str = "since-inception") -> 
 	"""
 	market = (market or "").upper()
 	report = _public_performance_report(market, period)
-	coordinated = coordinated_automation() or period == "verified-forward"
+	coordinated = coordinated_automation() or period in {"verified-forward", "reconstructed-inception"}
 	snapshot = {} if coordinated else (perf_repo.get_latest(market) or {})
 
 	portfolio_pct = report.get("portfolio_return")
@@ -135,7 +135,13 @@ def _build_performance_summary(market: str, period: str = "since-inception") -> 
 			"removal_event_id": report.get("removal_event_id"),
 			"period_label": report.get("period_label"),
 		} if period == "verified-forward" else {}),
-		**({"forward_performance": _build_performance_summary("US", "verified-forward")}
+		**({
+			"hypothetical": report.get("hypothetical", False),
+			"excluded_symbols": report.get("excluded_symbols", []),
+			"period_label": report.get("period_label"),
+		} if period == "reconstructed-inception" else {}),
+		**({"forward_performance": _build_performance_summary("US", "verified-forward"),
+		    "reconstructed_inception": _build_performance_summary("US", "reconstructed-inception")}
 		   if coordinated and market == "US" and period == "since-inception" else {}),
 	}
 
@@ -156,7 +162,7 @@ def alpha_performance_report(
 	market: str = Query(..., description="Market code: IN or US"),
 	period: str = Query(
 		...,
-		description="Period: 1m, 3m, 6m, 1y, since-inception, fy2025-26, or verified-forward (US only)",
+		description="Period: 1m, 3m, 6m, 1y, since-inception, fy2025-26, verified-forward, or reconstructed-inception (last two US only)",
 	),
 ):
 	return _public_performance_report(market.upper(), period.lower())

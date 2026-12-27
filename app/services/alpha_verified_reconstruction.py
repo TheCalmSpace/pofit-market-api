@@ -212,6 +212,46 @@ def reconstruct_us_forward(end, events, prices, *, final_holdings=None):
     return {**result, **meta}
 
 
+def reconstruct_us_inception_without_cprx(official, prices):
+    """Explicit counterfactual: original valid constituents, fixed equal initial weights.
+
+    CPRX ceased trading before inception; no other missing constituent is
+    silently dropped. No later pick is inserted into the initial basket.
+    This is not actual inception or rebalanced Alpha performance.
+    """
+    base = {"market": "US", "period": "reconstructed-inception",
+            "hypothetical": True, "excluded_symbols": ["CPRX"]}
+    blocked = lambda reason, **kw: {**base, "status": "blocked", "reason": reason, **kw}
+    if (official.get("market") != "US" or official.get("status") != "audit_only"
+            or official.get("daily_complete") is not True
+            or official.get("price_basis") != "unadjusted_close_price_return"):
+        return blocked("official_audit_incomplete")
+    original = set(official.get("initial_holdings", []))
+    if "CPRX" not in original or len(original) < 2:
+        return blocked("unverified_original_cprx_membership")
+    members = sorted(original - {"CPRX"})
+    try:
+        days = expected_sessions("US", date.fromisoformat(official["end"]))
+    except (KeyError, TypeError, ValueError):
+        return blocked("invalid_original_date_range")
+    if len(days) < 2 or days[0] != official.get("start") or len(days) != official.get("sessions"):
+        return blocked("invalid_original_date_range")
+    benchmark = BENCHMARKS["US"]
+    missing = {s: [d for d in days if positive_close(prices, s, d) is None]
+               for s in [*members, benchmark]}
+    missing = {s: d for s, d in missing.items() if d}
+    if missing:
+        return blocked("missing_counterfactual_closes", missing_prices=missing)
+    first, last = days[0], days[-1]
+    nav = 100 * sum(positive_close(prices, s, last) / positive_close(prices, s, first)
+                    for s in members) / len(members)
+    bench = 100 * positive_close(prices, benchmark, last) / positive_close(prices, benchmark, first)
+    return {**base, "status": "calculated", "start": first, "end": last,
+            "sessions": len(days), "daily_complete": True, "holdings_count": len(members),
+            "initial_holdings_count": len(original), "portfolio_nav": nav, "benchmark_nav": bench,
+            "price_basis": "unadjusted_close_price_return"}
+
+
 def audit_cached_market(market, now=None):
     """Read the existing verified cache only; no provider calls or NAV writes."""
     from datetime import timezone
@@ -265,6 +305,7 @@ def audit_cached_market(market, now=None):
     result = reconstruct(market, cutoff, events, prices, final_holdings=holdings)
     if market == "US":
         result["forward"] = reconstruct_us_forward(cutoff, events, prices, final_holdings=holdings)
+        result["reconstructed_inception"] = reconstruct_us_inception_without_cprx(result, prices)
     return result
 
 
@@ -281,4 +322,10 @@ def summarize_audit(result):
                              "missing_closes": sum(map(len, basket["missing_prices"].values()))}
     if "forward" in result:
         summary["forward"] = summarize_audit(result["forward"])
+    if "reconstructed_inception" in result:
+        reconstructed = result["reconstructed_inception"]
+        summary["reconstructed_inception"] = {
+            k: reconstructed[k] for k in ("status", "reason", "start", "end", "holdings_count",
+                                           "hypothetical", "excluded_symbols") if k in reconstructed
+        }
     return summary

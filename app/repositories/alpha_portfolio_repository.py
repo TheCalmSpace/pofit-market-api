@@ -28,6 +28,18 @@ class AlphaPortfolioRepository:
             raise RuntimeError("Atomic Alpha rebalance did not return 15 holdings")
         return response.data
 
+    def recover_inactive(self, market, reference_date):
+        """Atomic vacancy-only recovery; no direct portfolio/history writes."""
+        response = supabase.rpc("recover_inactive_alpha_holdings", {
+            "p_market": market, "p_reference_date": reference_date, "p_apply": True,
+        }).execute()
+        result = response.data
+        if not isinstance(result, dict) or result.get("status") not in {"healthy", "replaced", "blocked"}:
+            raise RuntimeError("Unexpected Alpha vacancy recovery response")
+        if result["status"] in {"healthy", "replaced"} and result.get("holdings") != 15:
+            raise RuntimeError("Alpha vacancy recovery did not retain 15 holdings")
+        return result
+
     def replace_all(self, market: str, rows: List[Dict[str, Any]]) -> None:
         (
             supabase.table(self.TABLE)

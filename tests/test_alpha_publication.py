@@ -67,8 +67,10 @@ def test_verified_rebalance_passes_full_set_once_without_legacy_writes():
     picks = [{"symbol": f"B{i}"} for i in range(15)]
     service.alpha_repo.get_all.return_value = current
     service.alpha_repo.reconcile_verified.return_value = 15
+    service.alpha_repo.recover_inactive.return_value = {"status": "healthy", "holdings": 15}
     now = datetime(2026, 12, 28, 2, tzinfo=timezone.utc)
     assert service.reconcile_verified_market("IN", picks, now) == 15
+    service.alpha_repo.recover_inactive.assert_called_once_with("IN", "2026-12-24")
     service.alpha_repo.reconcile_verified.assert_called_once_with(
         "IN", [r["symbol"] for r in current], [r["symbol"] for r in picks], "2026-12-24"
     )
@@ -117,3 +119,52 @@ def test_official_membership_audit_uses_inception_boundary():
     svc.history_repo.get_events_before.return_value = [{"symbol": "A", "action": "ADD"}]
     assert svc.audit_membership("IN")["consistent"]
     assert svc.history_repo.get_events_before.call_args.kwargs["since"] == "2026-09-12T00:00:00+05:30"
+
+@pytest.mark.parametrize("market", ["IN", "US"])
+@pytest.mark.parametrize("status", ["replaced", "blocked"])
+def test_vacancy_recovery_never_churns_or_partially_mutates(market, status):
+    from app.services.alpha_portfolio_service import AlphaPortfolioService
+    service = AlphaPortfolioService.__new__(AlphaPortfolioService)
+    service.alpha_repo, service.logger = MagicMock(), MagicMock()
+    holdings = [{"symbol": f"A{i}"} for i in range(15)]
+    picks = [{"symbol": f"B{i}"} for i in range(15)]
+    service.alpha_repo.get_all.return_value = holdings
+    service.alpha_repo.recover_inactive.return_value = {"status": status}
+    now = datetime(2026, 12, 28, 2, tzinfo=timezone.utc)
+    assert service.reconcile_verified_market(market, picks, now) == 15
+    service.alpha_repo.recover_inactive.assert_called_once_with(market, "2026-12-24")
+    service.alpha_repo.reconcile_verified.assert_not_called()
+    service.alpha_repo.delete.assert_not_called()
+    service.alpha_repo.insert_one.assert_not_called()
+
+
+def test_reconstructed_is_separate_from_actual_us_inception():
+    from app.routers import alpha
+    end = date(2026, 9, 15)
+    days = expected_sessions("US", end)
+    prices = {"^IXIC": {day: 100 for day in days},
+              "A": {days[0]: 100, days[1]: 110},
+              "B": {days[0]: 100, days[1]: 120}}
+    events = [{"id": i, "symbol": symbol, "action": "ADD",
+               "performed_at": "2026-09-13T00:00:00+00:00"}
+              for i, symbol in enumerate(["A", "B", "CPRX"], 1)]
+    from app.services.alpha_verified_reconstruction import reconstruct_us_inception_without_cprx
+    official = reconstruct("US", end, events, prices)
+    assert official["original"]["status"] == "incomplete"
+    reconstructed = reconstruct_us_inception_without_cprx(official, prices)
+    assert reconstructed["holdings_count"] == 2 and reconstructed["initial_holdings_count"] == 3
+    assert isclose(reconstructed["portfolio_nav"], 115)
+    official["reconstructed_inception"] = reconstructed
+    with patch.object(reporting, "_reports", {}), patch.object(alpha, "coordinated_automation", return_value=True):
+        reporting.record_verified_audit("US", official)
+        summary = alpha.performance("US")
+        assert summary["portfolio_return"] is None
+        assert summary["forward_performance"]["portfolio_return"] is None
+        report = summary["reconstructed_inception"]
+        assert report["hypothetical"] and report["excluded_symbols"] == ["CPRX"]
+        assert not report["verified_cumulative"] and isclose(report["portfolio_return"], 15)
+        del prices["B"][days[1]]
+        official["reconstructed_inception"] = reconstruct_us_inception_without_cprx(official, prices)
+        assert official["reconstructed_inception"]["status"] == "blocked"
+        reporting.record_verified_audit("US", official)
+        assert alpha.performance("US")["reconstructed_inception"]["portfolio_return"] is None
