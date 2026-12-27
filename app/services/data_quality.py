@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 
@@ -107,18 +107,16 @@ class DataQualityAssessor:
         if overall is None:
             return {"status": "insufficient", "reason": "overall_score is null"}
 
-        # Prefer score_calculated_at for score freshness; fall back to updated_at
-        # for backward compatibility with rows written before score_calculated_at existed.
-        score_updated = cls._parse_timestamp(cached.get("score_calculated_at"))
-        if score_updated is None:
-            score_updated = cls._parse_timestamp(cached.get("updated_at"))
-
+        # A row update may be a price-only write, not a score computation.
+        # Legacy numeric scores remain readable, but their freshness is unknown.
+        score_updated = cls.verified_score_timestamp(cached)
         if score_updated is None:
             return {
-                "status": "partial",
-                "reason": "score exists but timestamp is missing",
+                "status": "stale",
+                "reason": "Score calculation timestamp is missing or unverified",
                 "score": overall,
                 "model_version": score.get("model_version"),
+                "data_as_of": None,
             }
 
         age = datetime.utcnow() - score_updated
@@ -129,7 +127,7 @@ class DataQualityAssessor:
                 "age_hours": round(age.total_seconds() / 3600, 1),
                 "score": overall,
                 "model_version": score.get("model_version"),
-                "data_as_of": cached.get("score_calculated_at") or cached.get("updated_at"),
+                "data_as_of": cached.get("score_calculated_at"),
             }
 
         quote_quality = cls.assess_quote(cached)
@@ -139,7 +137,7 @@ class DataQualityAssessor:
                 "reason": f"Underlying quote data is {quote_quality['status']}: {quote_quality.get('reason')}",
                 "score": overall,
                 "model_version": score.get("model_version"),
-                "data_as_of": cached.get("score_calculated_at") or cached.get("updated_at"),
+                "data_as_of": cached.get("score_calculated_at"),
                 "underlying_quality": quote_quality,
             }
 
@@ -150,7 +148,7 @@ class DataQualityAssessor:
                 "reason": f"Underlying financial data is {financials_quality['status']}: {financials_quality.get('reason')}",
                 "score": overall,
                 "model_version": score.get("model_version"),
-                "data_as_of": cached.get("score_calculated_at") or cached.get("updated_at"),
+                "data_as_of": cached.get("score_calculated_at"),
                 "underlying_quality": financials_quality,
             }
 
@@ -158,8 +156,21 @@ class DataQualityAssessor:
             "status": "fresh",
             "score": overall,
             "model_version": score.get("model_version"),
-            "data_as_of": cached.get("score_calculated_at") or cached.get("updated_at"),
+            "data_as_of": cached.get("score_calculated_at"),
         }
+
+    @staticmethod
+    def verified_score_timestamp(cached):
+        value = (cached or {}).get("score_calculated_at")
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+            return parsed if parsed <= datetime.utcnow() else None
+        except (ValueError, TypeError, OverflowError):
+            return None
 
     @staticmethod
     def _parse_timestamp(value: Any) -> Optional[datetime]:

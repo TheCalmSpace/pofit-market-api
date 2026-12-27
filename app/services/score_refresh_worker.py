@@ -263,6 +263,13 @@ class ScoreRefreshWorker:
         }
         if success:
             payload["last_success_at"] = now.isoformat()
+        elif deferred and self._queue_rows is not None and symbol in self._queue_rows:
+            # A budget pause is not a completed refresh attempt. Retain its
+            # position and attempt count so the next bounded batch does not
+            # repeatedly favor the other market over this deferred job.
+            prior = self._queue_rows[symbol]
+            payload["last_attempt_at"] = prior.get("last_attempt_at")
+            payload["attempts"] = prior.get("attempts") or 0
         try:
             (supabase.table("score_refresh_queue").update(payload)
              .eq("symbol", symbol).eq("status", "processing")
@@ -283,8 +290,7 @@ class ScoreRefreshWorker:
             self._attempted_in_run.add(symbol)
             if not self._claim_job(symbol):
                 continue
-            if self._queue_rows is not None and symbol in self._queue_rows:
-                self._queue_rows[symbol]["last_attempt_at"] = datetime.now(timezone.utc).isoformat()
+            attempted_at = datetime.now(timezone.utc).isoformat()
             processed += 1
             try:
                 stock = self.market_service.refresh_stock(symbol)
@@ -324,6 +330,10 @@ class ScoreRefreshWorker:
                 self._complete_job(symbol, False, f"{type(exc).__name__}: {exc}")
                 errors.append(f"{symbol}: {type(exc).__name__}: {str(exc)[:100]}")
                 logger.warning("Failed to refresh %s: %s", symbol, exc)
+            # Budget branches break before reaching this update; their
+            # persisted and in-memory queue position both remain unchanged.
+            if self._queue_rows is not None and symbol in self._queue_rows:
+                self._queue_rows[symbol]["last_attempt_at"] = attempted_at
         return {
             "processed": processed,
             "success": success,

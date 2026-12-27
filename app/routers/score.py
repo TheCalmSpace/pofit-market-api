@@ -1,3 +1,4 @@
+import math
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.dependencies import get_optional_authenticated_user
@@ -73,14 +74,21 @@ def get_score(symbol: str):
             financial_history=stock.get("financial_history_json"),
             cached=raw_cache,
         )
-        # Only block on financial data issues, not quote issues
-        if gate_report.financial_status in ("INVALID", "INSUFFICIENT_DATA"):
-            pass  # Fall through to gate logic below
-        elif not gate_report.is_scoring_allowed and gate_report.quote_status in ("insufficient", "partial", "stale"):
-            # Return cached score as stale
+        value = cached_score.get("overall_score") if isinstance(cached_score, dict) else None
+        valid_score = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                       and math.isfinite(value) and 0 <= value <= 100)
+        # Serving a last-known-good score does not authorize a new scoring
+        # operation or rebalance. A recently refreshed quote must not hide a
+        # valid older score merely because the score's own timestamp is stale.
+        if (valid_score and not gate_report.is_scoring_allowed
+                and gate_report.financial_status in ("VALID", "PARTIAL")
+                and gate_report.price_validation_status != "INVALID"
+                and gate_report.quote_status != "invalid"
+                and (gate_report.score_status == "stale"
+                     or gate_report.quote_status in ("insufficient", "partial", "stale"))):
             response = ScoreResponse(**cached_score)
-            response.data_as_of = gate_report.data_as_of
-            response.calculated_at = (raw_cache or {}).get("score_calculated_at") or (raw_cache or {}).get("updated_at")
+            response.data_as_of = (raw_cache or {}).get("score_calculated_at")
+            response.calculated_at = (raw_cache or {}).get("score_calculated_at")
             response.data_quality_status = "stale"
             response.company_type = gate_report.company_type
             response.unavailable_metrics = gate_report.unavailable_metrics
@@ -113,7 +121,7 @@ def get_score(symbol: str):
     if quality["status"] == "stale":
         response = ScoreResponse(**stock["score_json"])
         response.data_as_of = quality.get("data_as_of")
-        response.calculated_at = (raw_cache or {}).get("score_calculated_at") or (raw_cache or {}).get("updated_at")
+        response.calculated_at = (raw_cache or {}).get("score_calculated_at")
         response.data_quality_status = "stale"
         response.company_type = gate_report.company_type
         response.unavailable_metrics = gate_report.unavailable_metrics
@@ -134,8 +142,8 @@ def get_score(symbol: str):
         )
 
     response = ScoreResponse(**stock["score_json"])
-    response.data_as_of = gate_report.data_as_of
-    response.calculated_at = (raw_cache or {}).get("score_calculated_at") or (raw_cache or {}).get("updated_at")
+    response.data_as_of = (raw_cache or {}).get("score_calculated_at")
+    response.calculated_at = (raw_cache or {}).get("score_calculated_at")
     response.model_version = quality.get("model_version")
     response.data_quality_status = "fresh"
     response.company_type = gate_report.company_type
@@ -144,6 +152,11 @@ def get_score(symbol: str):
 
 
 def _annotate_growth(response, cached):
+    # Never label an old score with a quote-only row update timestamp.
+    timestamp = DataQualityAssessor.verified_score_timestamp(cached)
+    if timestamp is None:
+        response.calculated_at = None
+        response.data_as_of = None
     coverage = growth_coverage((cached or {}).get("metrics_json"))
     response.growth_input_status = coverage["growth_input_status"]
     response.growth_input_count = coverage["growth_input_count"]
