@@ -3,7 +3,7 @@ from typing import List
 
 from app.models.metrics import MetricsResponse
 from app.models.score import ScoreResponse, ScoreSummary
-from app.services.growth_coverage import growth_coverage
+from app.services.growth_coverage import FIELDS, growth_coverage, valid_growth_input
 
 
 class ScoreService:
@@ -48,32 +48,11 @@ class ScoreService:
         )
 
     def _growth_score(self, metrics: MetricsResponse) -> float:
-        values = []
-
-        if metrics.growth.revenue_cagr_3y is not None:
-            values.append(
-                self._scale_positive(
-                    metrics.growth.revenue_cagr_3y,
-                    25,
-                )
-            )
-
-        if metrics.growth.eps_cagr_3y is not None:
-            values.append(
-                self._scale_positive(
-                    metrics.growth.eps_cagr_3y,
-                    25,
-                )
-            )
-
-        if metrics.growth.free_cash_flow_cagr_3y is not None:
-            values.append(
-                self._scale_positive(
-                    metrics.growth.free_cash_flow_cagr_3y,
-                    25,
-                )
-            )
-
+        # Keep the v1 25% target and weights. Only finite inputs enter the
+        # average, exactly as in the public growth confidence calculation.
+        values = [self._scale_positive(value, 25)
+                  for field in FIELDS
+                  if valid_growth_input(value := getattr(metrics.growth, field))]
         return self._average(values)
 
     def _quality_score(self, metrics: MetricsResponse) -> float:

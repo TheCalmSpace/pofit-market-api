@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -8,6 +9,7 @@ from app.services.yahoo_run_scope import yahoo_run
 from app.core.supabase import supabase
 from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
 from app.utils.postgrest import batched
+from app.utils.market_timestamp import parse_market_timestamp
 from app.services.market_data_service import MarketDataService
 from app.services.yahoo_egress import (
     EgressLimitError, RunEgressLimitError, SHARED_MAX_REQUESTS, SHARED_MAX_RESPONSE_BYTES,
@@ -29,6 +31,10 @@ MAX_RUNTIME_SECONDS = int(os.getenv("SCORE_REFRESH_MAX_RUNTIME", "300"))
 # each batch. These are admission hints, not replacement transport limits.
 _MIN_STOCK_REQUESTS = 10
 _MIN_STOCK_RESPONSE_BYTES = 256 * 1024
+# Spare capacity only: never open another provider run for optional quotes.
+_SPARE_QUOTE_REQUESTS = 8
+_SPARE_QUOTE_BYTES = 256 * 1024
+_SPARE_QUOTE_WINDOW = 12
 
 
 def _queue_table_exists() -> bool:
@@ -97,6 +103,36 @@ def _fair_due_rows(rows, country_by_symbol, alpha_symbols, now, attempted, limit
     return ordered[:limit]
 
 
+
+def _incomplete_retry_delay(row, has_score, is_alpha):
+    """Back off repeated missing fundamentals, not transient transport errors."""
+    row = row or {}
+    if has_score or is_alpha or row.get("last_success_at") or row.get("status") != "failed":
+        return timedelta(days=1)
+    attempts = max(1, min(3, int(row.get("attempts") or 0)))
+    return timedelta(days=min(7, 2 ** attempts))
+
+
+def _spare_quote_candidates(rows, countries, excluded, now, cursor):
+    """Rotate deferred active stocks; don't duplicate imminent full refreshes."""
+    candidates = []
+    for symbol, row in rows.items():
+        if (symbol in excluded or symbol not in countries
+                or row.get("status") not in {"completed", "failed"}
+                or "not found" in str(row.get("failure_reason") or "").lower()):
+            continue
+        retry = parse_market_timestamp(row.get("next_retry_at"))
+        if retry is not None and retry > now:
+            candidates.append(symbol)
+    candidates.sort()
+    if not candidates:
+        return []
+    window = min(_SPARE_QUOTE_WINDOW, len(candidates))
+    slot = int(now.timestamp()) // (4 * 3600)
+    start = (slot * MAX_BATCHES * _SPARE_QUOTE_WINDOW + cursor * _SPARE_QUOTE_WINDOW) % len(candidates)
+    return [candidates[(start + i) % len(candidates)] for i in range(window)]
+
+
 class ScoreRefreshWorker:
     def __init__(self) -> None:
         self.market_service = MarketDataService()
@@ -107,6 +143,8 @@ class ScoreRefreshWorker:
         self._queue_rows = None
         self._active_countries = {}
         self._attempted_in_run = set()
+        self._spare_quotes_attempted = set()
+        self._spare_quote_cursor = 0
 
     def recover_abandoned_locks(self) -> int:
         if not self.use_queue:
@@ -157,7 +195,7 @@ class ScoreRefreshWorker:
                 offset += 1000
 
         existing = paged_rows("score_refresh_queue",
-            "symbol,attempts,status,priority,last_attempt_at,next_retry_at,created_at")
+            "symbol,attempts,status,priority,last_attempt_at,next_retry_at,created_at,last_success_at,failure_reason")
         active = paged_rows("stocks", "symbol,country", active=True)
         missing = sorted(active.keys() - existing.keys())
         for batch in batched(missing, 200):
@@ -173,6 +211,8 @@ class ScoreRefreshWorker:
         self._active_countries = {symbol: row.get("country") or "OTHER"
                                   for symbol, row in active.items()}
         self._attempted_in_run.clear()
+        self._spare_quotes_attempted.clear()
+        self._spare_quote_cursor = 0
         logger.info("Score queue: %d active, %d enrolled, %d Alpha priorities",
                     len(active), len(missing), len(self.priority_symbols))
 
@@ -286,7 +326,58 @@ class ScoreRefreshWorker:
 
     def run_batch(self) -> Dict[str, Any]:
         with yahoo_run() as usage:
-            return self._run_batch(usage)
+            report = self._run_batch(usage)
+            # Only use the unused part of a score batch that has already
+            # reached its admission boundary. The next financial job stays
+            # unclaimed, and a quote never changes its score queue status.
+            if (report.get("boundary_pause") and report.get("success")
+                    and not report.get("provider_failures")
+                    and not report.get("budget_exhausted")):
+                self._refresh_spare_quote(usage, report)
+            return report
+
+    def _refresh_spare_quote(self, usage, report):
+        if (not self._queue_rows
+                or usage.requests + _SPARE_QUOTE_REQUESTS > SHARED_MAX_REQUESTS
+                or usage.bytes + _SPARE_QUOTE_BYTES > SHARED_MAX_RESPONSE_BYTES):
+            return
+        now = datetime.now(timezone.utc)
+        symbols = _spare_quote_candidates(
+            self._queue_rows, self._active_countries,
+            self._attempted_in_run | self._spare_quotes_attempted, now,
+            self._spare_quote_cursor,
+        )
+        self._spare_quote_cursor += 1
+        if not symbols:
+            return
+        initial_requests, initial_bytes = usage.requests, usage.bytes
+        try:
+            rows = self.market_service.stock_data_repo.get_quote_data_many(symbols)
+            cached = {row["symbol"]: row.get("quote_json") or {} for row in rows}
+            for symbol in symbols:
+                quote = cached.get(symbol, {})
+                price = quote.get("current_price")
+                before = parse_market_timestamp(quote.get("market_timestamp"))
+                if (not isinstance(price, (int, float)) or isinstance(price, bool)
+                        or not math.isfinite(price) or price <= 0
+                        or (before is not None and now - before < timedelta(days=1))):
+                    continue
+                self._spare_quotes_attempted.add(symbol)
+                report["quote_attempts"] = 1
+                result = self.market_service.refresh_quote(symbol)
+                after = parse_market_timestamp((result.get("quote_json") or {}).get("market_timestamp"))
+                report["quote_updates"] = int(after is not None and after <= now and
+                                              (before is None or after > before))
+                break
+        except RunEgressLimitError:
+            logger.info("Optional quote reached the existing operation limit")
+        except EgressLimitError:
+            report["budget_exhausted"] = True
+        except Exception:
+            logger.warning("Optional quote refresh unavailable", exc_info=True)
+        finally:
+            report["requests"] = report.get("requests", 0) + usage.requests - initial_requests
+            report["response_bytes"] = report.get("response_bytes", 0) + usage.bytes - initial_bytes
 
     def _run_batch(self, usage) -> Dict[str, Any]:
         symbols = self.get_pending_symbols(BATCH_SIZE)
@@ -327,7 +418,12 @@ class ScoreRefreshWorker:
                 else:
                     failed += 1
                     reason = (stock or {}).get("refresh_reason") or "No new score produced"
-                    self._complete_job(symbol, False, reason, timedelta(days=1))
+                    delay = _incomplete_retry_delay(
+                        (self._queue_rows or {}).get(symbol),
+                        isinstance(score, dict) and score.get("overall_score") is not None,
+                        symbol in self.priority_symbols,
+                    )
+                    self._complete_job(symbol, False, reason, delay)
                     errors.append(f"{symbol}: {reason}")
             except RunEgressLimitError as exc:
                 processed -= 1
@@ -395,6 +491,7 @@ class ScoreRefreshWorker:
         operation_pauses = 0
         boundary_pauses = 0
         requests = response_bytes = 0
+        quote_attempts = quote_updates = 0
         self.recover_abandoned_locks()
         self.prepare_queue()
         while batches < MAX_BATCHES and (time.monotonic() - start_time) < MAX_RUNTIME_SECONDS:
@@ -405,6 +502,8 @@ class ScoreRefreshWorker:
             boundary_pauses += int(batch.get("boundary_pause", False))
             requests += batch.get("requests", 0)
             response_bytes += batch.get("response_bytes", 0)
+            quote_attempts += batch.get("quote_attempts", 0)
+            quote_updates += batch.get("quote_updates", 0)
             if batch["processed"] == 0:
                 # No forward progress: do not spin on an oversized stock.
                 budget_exhausted = budget_exhausted or run_limit_reached
@@ -432,4 +531,6 @@ class ScoreRefreshWorker:
             "boundary_pauses": boundary_pauses,
             "requests": requests,
             "response_bytes": response_bytes,
+            "quote_attempts": quote_attempts,
+            "quote_updates": quote_updates,
         }
