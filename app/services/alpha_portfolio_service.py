@@ -1,5 +1,6 @@
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Dict, List
 
 from app.repositories.daily_top_picks_repository import DailyTopPicksRepository
@@ -8,6 +9,8 @@ from app.repositories.alpha_history_repository import AlphaHistoryRepository
 from app.repositories.stock_data_repository import StockDataRepository
 from app.services.market_data_service import MarketDataService
 from app.services.alpha_membership_audit import membership_audit
+from app.services.alpha_close_dates import completed_date_cutoff, inception_timestamp, MARKET_CLOSE
+from app.services.alpha_verified_reconstruction import expected_sessions, session_close, SPECIAL
 
 
 def _stable_unique(symbols) -> List[str]:
@@ -71,8 +74,33 @@ class AlphaPortfolioService:
 
     def audit_membership(self, market: str) -> dict:
         holdings = self.alpha_repo.get_all(market)
-        events = self.history_repo.get_events_before(market, datetime.now(timezone.utc).isoformat())
+        events = self.history_repo.get_events_before(
+            market, datetime.now(timezone.utc).isoformat(), since=inception_timestamp(market),
+        )
         return membership_audit(holdings, events)
+
+    def reconcile_verified_market(self, market: str, picks, now=None) -> int:
+        """Coordinated mode: never partially mutate a portfolio or use stale picks."""
+        now = now or datetime.now(timezone.utc)
+        current = self.alpha_repo.get_all(market)
+        current_symbols = [row["symbol"].upper() for row in current]
+        picked = [row["symbol"].upper() for row in picks[:self.ALPHA_SIZE]]
+        if (len(current_symbols) != self.ALPHA_SIZE or len(set(current_symbols)) != self.ALPHA_SIZE
+                or len(picked) != self.ALPHA_SIZE or len(set(picked)) != self.ALPHA_SIZE):
+            raise ValueError("Exactly 15 unique Alpha holdings and picks required")
+        today = now.astimezone(ZoneInfo(MARKET_CLOSE[market][0])).date()
+        upcoming = [day for day in expected_sessions(market, today + timedelta(days=1))
+                    if day >= today.isoformat() and day not in SPECIAL[market]
+                    and now < session_close(market, day) <= now + timedelta(hours=24)]
+        if not upcoming:
+            self.logger.info("No upcoming regular Alpha close within 24 hours for %s; holdings unchanged", market)
+            return len(current_symbols)
+        sessions = expected_sessions(market, completed_date_cutoff(market, now))
+        if not sessions:
+            raise ValueError("No completed Alpha session")
+        # The RPC checks the latest ranking and official history again under
+        # lock, then validates a provider-dated price for every new member.
+        return self.alpha_repo.reconcile_verified(market, current_symbols, picked, sessions[-1])
 
     def reconcile_all(self) -> Dict[str, int]:
         """Reconcile both supported markets and return resulting sizes.

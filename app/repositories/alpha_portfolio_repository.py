@@ -16,6 +16,18 @@ class AlphaPortfolioRepository:
 
         return result.data or []
 
+    def reconcile_verified(self, market, expected_symbols, pick_symbols, min_quote_date):
+        """Single transaction: compare membership, validate picks, write events and holdings."""
+        response = supabase.rpc("reconcile_alpha_portfolio_verified", {
+            "p_market": market,
+            "p_expected_symbols": expected_symbols,
+            "p_pick_symbols": pick_symbols,
+            "p_min_quote_date": min_quote_date,
+        }).execute()
+        if response.data != 15:
+            raise RuntimeError("Atomic Alpha rebalance did not return 15 holdings")
+        return response.data
+
     def replace_all(self, market: str, rows: List[Dict[str, Any]]) -> None:
         (
             supabase.table(self.TABLE)

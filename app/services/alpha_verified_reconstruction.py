@@ -172,9 +172,11 @@ def audit_cached_market(market, now=None):
     from app.repositories.alpha_history_repository import AlphaHistoryRepository
     from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
     from app.services.alpha_close_dates import completed_date_cutoff, inception_timestamp
+    from app.services.alpha_membership_audit import membership_audit, replay_symbols
 
     market = market.upper()
-    cutoff = completed_date_cutoff(market, now or datetime.now(timezone.utc))
+    now = now or datetime.now(timezone.utc)
+    cutoff = completed_date_cutoff(market, now)
     try:
         sessions = expected_sessions(market, cutoff)
         if len(sessions) < 2:
@@ -182,10 +184,18 @@ def audit_cached_market(market, now=None):
         as_of = session_close(market, sessions[-1]).isoformat()
     except ValueError as exc:
         return {"market": market, "status": "blocked", "reason": str(exc)}
-    events = AlphaHistoryRepository().get_events_before(
-        market, as_of, since=inception_timestamp(market),
+    # Compare current membership with the full official history, but evaluate
+    # the portfolio as of the last completed close, not today's pending picks.
+    all_events = AlphaHistoryRepository().get_events_before(
+        market, now.isoformat(), since=inception_timestamp(market),
     )
-    holdings = [row["symbol"] for row in AlphaPortfolioRepository().get_all(market)]
+    current = AlphaPortfolioRepository().get_all(market)
+    if not membership_audit(current, all_events)["consistent"]:
+        return {"market": market, "status": "blocked", "reason": "membership_mismatch"}
+    close = datetime.fromisoformat(as_of)
+    events = [e for e in all_events
+              if datetime.fromisoformat(str(e["performed_at"]).replace("Z", "+00:00")) <= close]
+    holdings = replay_symbols(events)
     symbols = sorted({row["symbol"].upper() for row in events} | {BENCHMARKS[market]})
     prices = {s: {} for s in symbols}
     for start in range(0, len(symbols), 20):
