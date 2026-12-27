@@ -4,12 +4,14 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
-from app.services.yahoo_run_scope import bounded_yahoo_run
+from app.services.yahoo_run_scope import yahoo_run
 from app.core.supabase import supabase
 from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
 from app.utils.postgrest import batched
 from app.services.market_data_service import MarketDataService
-from app.services.yahoo_egress import EgressLimitError, RunEgressLimitError
+from app.services.yahoo_egress import (
+    EgressLimitError, RunEgressLimitError, SHARED_MAX_REQUESTS, SHARED_MAX_RESPONSE_BYTES,
+)
 from app.services.valuation_benchmark_service import valuation_peer_snapshot
 from app.services.automation_mode import oracle_score_worker_is_active
 from app.services.yahoo_service import SymbolNotFoundError
@@ -22,6 +24,11 @@ STALE_DAYS = int(os.getenv("SCORE_REFRESH_STALE_DAYS", "7"))
 LEASE_EXPIRY_MINUTES = int(os.getenv("SCORE_REFRESH_LEASE_MINUTES", "30"))
 MAX_BATCHES = int(os.getenv("SCORE_REFRESH_MAX_BATCHES", "5"))
 MAX_RUNTIME_SECONDS = int(os.getenv("SCORE_REFRESH_MAX_RUNTIME", "300"))
+
+# Conservative starting estimate; adapt to measured stock downloads within
+# each batch. These are admission hints, not replacement transport limits.
+_MIN_STOCK_REQUESTS = 10
+_MIN_STOCK_RESPONSE_BYTES = 256 * 1024
 
 
 def _queue_table_exists() -> bool:
@@ -277,21 +284,39 @@ class ScoreRefreshWorker:
         except Exception as e:
             logger.warning("Failed to update queue for %s: %s", symbol, e)
 
-    @bounded_yahoo_run
     def run_batch(self) -> Dict[str, Any]:
+        with yahoo_run() as usage:
+            return self._run_batch(usage)
+
+    def _run_batch(self, usage) -> Dict[str, Any]:
         symbols = self.get_pending_symbols(BATCH_SIZE)
         if not symbols:
             return {"processed": 0, "success": 0, "failed": 0, "message": "No pending stocks"}
         success = failed = processed = provider_failures = 0
         budget_exhausted = False
         run_limit_reached = False
+        boundary_pause = False
         errors = []
+        # Measure actual transport usage, not the number of service calls.
+        initial_requests, initial_bytes = usage.requests, usage.bytes
+        request_hint = _MIN_STOCK_REQUESTS
+        byte_hint = _MIN_STOCK_RESPONSE_BYTES
         for symbol in symbols:
+            if processed and (
+                usage.requests + request_hint > SHARED_MAX_REQUESTS
+                or usage.bytes + byte_hint > SHARED_MAX_RESPONSE_BYTES
+            ):
+                # Keep the next stock unclaimed and in its existing queue
+                # position. The next batch starts with a fresh allowance.
+                run_limit_reached = boundary_pause = True
+                logger.info("Score batch paused before %s: insufficient remaining operation headroom", symbol)
+                break
             self._attempted_in_run.add(symbol)
             if not self._claim_job(symbol):
                 continue
             attempted_at = datetime.now(timezone.utc).isoformat()
             processed += 1
+            before_requests, before_bytes = usage.requests, usage.bytes
             try:
                 stock = self.market_service.refresh_stock(symbol)
                 score = stock.get("score_json") if stock else None
@@ -330,6 +355,8 @@ class ScoreRefreshWorker:
                 self._complete_job(symbol, False, f"{type(exc).__name__}: {exc}")
                 errors.append(f"{symbol}: {type(exc).__name__}: {str(exc)[:100]}")
                 logger.warning("Failed to refresh %s: %s", symbol, exc)
+            request_hint = max(request_hint, usage.requests - before_requests)
+            byte_hint = max(byte_hint, usage.bytes - before_bytes)
             # Budget branches break before reaching this update; their
             # persisted and in-memory queue position both remain unchanged.
             if self._queue_rows is not None and symbol in self._queue_rows:
@@ -341,6 +368,9 @@ class ScoreRefreshWorker:
             "provider_failures": provider_failures,
             "budget_exhausted": budget_exhausted,
             "run_limit_reached": run_limit_reached,
+            "boundary_pause": boundary_pause,
+            "requests": usage.requests - initial_requests,
+            "response_bytes": usage.bytes - initial_bytes,
             "symbols": symbols,
             "errors": errors[:10],
             "queue_mode": self.use_queue,
@@ -363,6 +393,8 @@ class ScoreRefreshWorker:
         batches = 0
         budget_exhausted = False
         operation_pauses = 0
+        boundary_pauses = 0
+        requests = response_bytes = 0
         self.recover_abandoned_locks()
         self.prepare_queue()
         while batches < MAX_BATCHES and (time.monotonic() - start_time) < MAX_RUNTIME_SECONDS:
@@ -370,6 +402,9 @@ class ScoreRefreshWorker:
             budget_exhausted = batch.get("budget_exhausted", False)
             run_limit_reached = batch.get("run_limit_reached", False)
             operation_pauses += int(run_limit_reached)
+            boundary_pauses += int(batch.get("boundary_pause", False))
+            requests += batch.get("requests", 0)
+            response_bytes += batch.get("response_bytes", 0)
             if batch["processed"] == 0:
                 # No forward progress: do not spin on an oversized stock.
                 budget_exhausted = budget_exhausted or run_limit_reached
@@ -394,4 +429,7 @@ class ScoreRefreshWorker:
             "total_failed": total_failed,
             "runtime_seconds": round(time.monotonic() - start_time, 1),
             "operation_pauses": operation_pauses,
+            "boundary_pauses": boundary_pauses,
+            "requests": requests,
+            "response_bytes": response_bytes,
         }
