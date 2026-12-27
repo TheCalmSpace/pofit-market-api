@@ -1,11 +1,9 @@
-import csv
-import io
 import logging
 import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set
 
 from app.core.supabase import supabase
 from app.services.nse_client import NSEClient
@@ -70,8 +68,9 @@ class UniverseSyncService:
         while True:
             result = (
                 supabase.table("stocks")
-                .select("id, symbol, company_name, isin, exchange, status, last_synced_at")
+                .select("id, symbol, company_name, isin, exchange, status, last_synced_at, sector, industry, is_active")
                 .eq("exchange", "NSE")
+                .order("id")
                 .range(offset, offset + UNIVERSE_PAGE_SIZE - 1)
                 .execute()
             )
@@ -144,11 +143,12 @@ class UniverseSyncService:
 
         sector, industry = NSEClient.infer_sector_industry(meta)
 
-        if meta_unavailable and existing:
-            # Never overwrite a stored sector/industry with NULL just because
-            # NSE refused the metadata request.
-            sector = existing.get("sector") or sector
-            industry = existing.get("industry") or industry
+        if existing:
+            # A successful response may still omit individual metadata fields.
+            # Preserve known values whenever the provider has no replacement.
+            sector = sector or existing.get("sector")
+            industry = industry or existing.get("industry")
+            isin = isin or existing.get("isin")
 
         # NOTE: the NSE `series` is intentionally not persisted. It is only
         # used to decide whether a row is a tradable series (see `run`), and
@@ -184,8 +184,10 @@ class UniverseSyncService:
         changes = {}
         fields_to_check = ["symbol", "company_name", "isin", "status", "sector", "industry", "is_active"]
         for field in fields_to_check:
+            if field not in payload:
+                continue
             old_val = existing.get(field)
-            new_val = payload.get(field)
+            new_val = payload[field]
             if old_val != new_val:
                 changes[field] = new_val
         return changes
@@ -205,6 +207,13 @@ class UniverseSyncService:
             return self.report
 
         self.report.nse_records_discovered = len(sec_list)
+        if not sec_list:
+            self.report.final_status = "FAILED"
+            self.report.errors.append("NSE securities list is empty")
+            self.report.sync_duration_seconds = time.time() - start
+            logger.error("NSE securities list is empty; catalogue unchanged")
+            return self.report
+
         existing = self._fetch_existing_universe()
         isin_map = self.nse.fetch_active_securities_isin()
 
@@ -317,7 +326,9 @@ class UniverseSyncService:
                         )
                     else:
                         try:
-                            supabase.table("stocks").update(changes).eq("id", rec["id"]).execute()
+                            supabase.table("stocks").update(
+                                {**changes, "last_synced_at": payload["last_synced_at"]}
+                            ).eq("id", rec["id"]).execute()
                             self.report.updated_securities += 1
                             if changes.get("status") in ("DELISTED", "SUSPENDED"):
                                 self.report.inactive += 1
@@ -335,6 +346,9 @@ class UniverseSyncService:
                             ).eq("id", rec["id"]).execute()
                         except Exception as exc:
                             logger.warning("Failed to update last_synced_at for %s: %s", symbol, exc)
+                            self.report.failed_rows += 1
+                            self.report.errors.append(f"last_synced_at {symbol}: {exc}")
+                            continue
                     self.report.unchanged_securities += 1
 
         self.report.sync_duration_seconds = time.time() - start

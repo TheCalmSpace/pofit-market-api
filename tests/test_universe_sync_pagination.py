@@ -82,7 +82,7 @@ def _make_supabase_mock(pages, insert_side_effect=None):
         response.execute.return_value = SimpleNamespace(data=rows)
         return response
 
-    builder.range.side_effect = _range
+    builder.order.return_value.range.side_effect = _range
 
     if insert_side_effect is None:
         supabase_mock.table.return_value.insert.return_value.execute.return_value = (
@@ -388,3 +388,65 @@ class TestInsertFailuresAreLoud:
         assert report.final_status == "SUCCESS"
         supabase_mock.table.return_value.insert.assert_not_called()
         supabase_mock.table.return_value.update.assert_not_called()
+
+
+class TestCataloguePreservation:
+    def test_select_includes_preserved_fields_and_stable_order(self):
+        service, db, _ = _make_service([[]], sec_list=[])
+        with _installed(db):
+            service._fetch_existing_universe()
+        selected = db.table.return_value.select.call_args.args[0]
+        assert {"sector", "industry", "is_active"} <= {
+            column.strip() for column in selected.split(",")
+        }
+        db.table.return_value.select.return_value.eq.return_value.order.assert_called_once_with("id")
+
+    def test_bulk_list_sync_does_not_erase_metadata(self):
+        row = dict(_existing_row(0), sector="Energy", industry="Oil & Gas", is_active=True)
+        sec = {"Symbol": row["symbol"], "Series": "EQ", "Security Name": row["company_name"]}
+        service, db, _ = _make_service([[row]], [sec])
+        service.nse.fetch_active_securities_isin.return_value = {
+            row["company_name"]: row["isin"]
+        }
+        with _installed(db):
+            report = service.run()
+        assert report.unchanged_securities == 1
+        assert report.updated_securities == 0
+        assert set(db.table.return_value.update.call_args.args[0]) == {"last_synced_at"}
+        service.nse.equity_meta_info.assert_not_called()
+
+    def test_partial_metadata_does_not_erase_fields_and_changes_have_timestamp(self):
+        row = dict(_existing_row(0), sector="Energy", industry="Oil & Gas", is_active=True)
+        sec = {"Symbol": row["symbol"], "Series": "EQ", "Security Name": "RENAMED COMPANY"}
+        service, db, _ = _make_service([[row]], [sec], meta={"sector": "Industrials"})
+        with _installed(db):
+            report = service.run()
+        assert report.updated_securities == 1
+        update = db.table.return_value.update.call_args.args[0]
+        assert update["sector"] == "Industrials"
+        assert update["company_name"] == "RENAMED COMPANY"
+        assert "last_synced_at" in update
+        assert "industry" not in update
+        assert "isin" not in update
+
+    def test_missing_optional_status_field_does_not_clear_active_flag(self):
+        service = UniverseSyncService(nse_client=MagicMock(spec=NSEClient))
+        assert service._detect_changes({"is_active": True}, {}) == {}
+
+    def test_empty_list_fails_without_database_changes(self):
+        service, db, _ = _make_service([[]], sec_list=[])
+        with _installed(db):
+            report = service.run()
+        assert report.final_status == "FAILED"
+        db.table.assert_not_called()
+
+    def test_failed_timestamp_write_is_not_reported_as_success(self):
+        row = dict(_existing_row(0), is_active=True)
+        sec = {"Symbol": row["symbol"], "Series": "EQ", "Security Name": row["company_name"]}
+        service, db, _ = _make_service([[row]], [sec], meta={"isin": row["isin"]})
+        db.table.return_value.update.return_value.eq.return_value.execute.side_effect = RuntimeError("write failed")
+        with _installed(db):
+            report = service.run()
+        assert report.final_status == "FAILED"
+        assert report.failed_rows == 1
+        assert report.unchanged_securities == 0
