@@ -194,6 +194,8 @@ def refresh_scores():
 			"requests": report.get("requests", 0),
 			"response_bytes": report.get("response_bytes", 0),
 			"boundary_pauses": report.get("boundary_pauses", 0),
+			"quote_attempts": report.get("quote_attempts", 0),
+			"quote_updates": report.get("quote_updates", 0),
 		}
 		if report["budget_exhausted"]:
 			run_status = "budget_paused"

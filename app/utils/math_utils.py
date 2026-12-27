@@ -6,6 +6,7 @@ throughout the Metrics Engine and Scoring Engine.
 """
 
 from typing import Iterable, Optional
+import math
 
 
 def safe_divide(
@@ -50,6 +51,8 @@ def calculate_cagr(
         start_value is None
         or end_value is None
         or years <= 0
+        or not math.isfinite(start_value)
+        or not math.isfinite(end_value)
         or start_value <= 0
         or end_value <= 0
     ):
@@ -57,7 +60,7 @@ def calculate_cagr(
 
     cagr = ((end_value / start_value) ** (1 / years) - 1) * 100
 
-    return round(cagr, 2)
+    return round(cagr, 2) if math.isfinite(cagr) else None
 
 
 def percentage_change(

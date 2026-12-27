@@ -217,3 +217,79 @@ def test_operation_limit_propagates_through_provider_retry():
     with pytest.raises(RunEgressLimitError):
         YahooService()._with_transient_retries(operation)
     operation.assert_called_once()
+
+
+def test_persistent_missing_financials_backoff_is_bounded():
+    from app.services.score_refresh_worker import _incomplete_retry_delay
+
+    failed = {"status": "failed", "attempts": 2}
+    assert _incomplete_retry_delay({}, False, False) == timedelta(days=1)
+    assert _incomplete_retry_delay(failed, False, False) == timedelta(days=4)
+    assert _incomplete_retry_delay(dict(failed, attempts=100), False, False) == timedelta(days=7)
+    assert _incomplete_retry_delay(failed, True, False) == timedelta(days=1)
+    assert _incomplete_retry_delay(failed, False, True) == timedelta(days=1)
+    assert _incomplete_retry_delay(dict(failed, last_success_at="verified"), False, False) == timedelta(days=1)
+
+
+def test_spare_quote_candidates_exclude_due_inactive_and_missing_symbols():
+    from datetime import datetime, timezone
+    from app.services.score_refresh_worker import _spare_quote_candidates
+
+    now = datetime(2026, 12, 27, tzinfo=timezone.utc)
+    later = "2026-12-28T00:00:00+00:00"
+    rows = {
+        "A": {"status": "completed", "next_retry_at": later},
+        "B": {"status": "failed", "next_retry_at": later},
+        "CPRX": {"status": "failed", "next_retry_at": later, "failure_reason": "Symbol not found"},
+        "DUE": {"status": "pending"},
+        "INACTIVE": {"status": "completed", "next_retry_at": later},
+    }
+    countries = dict.fromkeys(("A", "B", "CPRX", "DUE"), "US")
+    assert _spare_quote_candidates(rows, countries, {"A"}, now, 0) == ["B"]
+
+
+def test_optional_quote_uses_same_run_and_never_claims_financial_job():
+    from app.services.yahoo_run_scope import RunUsage
+
+    with patch("app.services.score_refresh_worker._queue_table_exists", return_value=True), patch(
+        "app.services.score_refresh_worker.MarketDataService"
+    ):
+        worker = ScoreRefreshWorker()
+    worker._queue_rows = {"A": {"status": "completed", "next_retry_at": "2099-01-01T00:00:00+00:00"}}
+    worker._active_countries = {"A": "IN"}
+    worker._claim_job = MagicMock()
+    worker.market_service.stock_data_repo.get_quote_data_many.return_value = [
+        {"symbol": "A", "quote_json": {"current_price": 100, "market_timestamp": "2020-01-01T00:00:00+00:00"}}
+    ]
+    usage = RunUsage(requests=38, bytes=100)
+    def refresh(symbol):
+        usage.requests += 2
+        usage.bytes += 100
+        return {"quote_json": {"current_price": 101, "market_timestamp": "2020-01-02T00:00:00+00:00"}}
+    worker.market_service.refresh_quote.side_effect = refresh
+    report = {"requests": 38, "response_bytes": 100}
+    worker._refresh_spare_quote(usage, report)
+    assert report == {"requests": 40, "response_bytes": 200, "quote_attempts": 1, "quote_updates": 1}
+    worker._claim_job.assert_not_called()
+    worker.market_service.refresh_stock.assert_not_called()
+    # No quote is started if remaining capacity is too small.
+    worker.market_service.refresh_quote.reset_mock()
+    worker._refresh_spare_quote(RunUsage(requests=49), {})
+    worker.market_service.refresh_quote.assert_not_called()
+
+
+def test_non_finite_growth_inputs_do_not_enter_v1_average():
+    from app.models.metrics import GrowthMetrics
+    from app.services.score_service import ScoreService
+    from app.services.growth_coverage import growth_coverage
+    from app.utils.math_utils import calculate_cagr
+
+    growth = GrowthMetrics(revenue_cagr_3y=12.5, eps_cagr_3y=float("inf"),
+                           free_cash_flow_cagr_3y=float("nan"))
+    # _growth_score only consumes growth metrics; use a lightweight fixture.
+    from types import SimpleNamespace
+    assert ScoreService()._growth_score(SimpleNamespace(growth=growth)) == 50
+    assert growth_coverage({"growth": growth.model_dump()})["growth_input_count"] == 1
+    assert calculate_cagr(100, float("inf"), 3) is None
+    assert calculate_cagr(float("nan"), 110, 3) is None
+    assert calculate_cagr(100, 133.1, 3) == 10
