@@ -178,6 +178,68 @@ class MarketDataService:
         return payload
 
     @bounded_yahoo_run
+    def ensure_alpha_entry_reference(self, symbol: str, market: str, session: str, now: datetime) -> bool:
+        """Use a dated cached quote or the actual completed session close.
+
+        Do not download fundamentals, advance score freshness or invent a
+        quote time. A daily bar is explicitly identified as a session close.
+        The existing atomic membership RPC still validates every entry.
+        """
+        from app.services.alpha_verified_reconstruction import session_close, ZONES
+
+        cutoff = session_close(market, session)
+        if now < cutoff:
+            return False
+
+        def usable(quote):
+            try:
+                stamp = parse_market_timestamp(quote.get("market_timestamp"))
+                price = float(quote.get("current_price"))
+                return (stamp is not None and stamp <= now + timedelta(minutes=5)
+                        and stamp.astimezone(ZONES[market]).date().isoformat() >= session
+                        and math.isfinite(price) and price > 0)
+            except (TypeError, ValueError, OverflowError):
+                return False
+
+        existing = (self.stock_data_repo.get_quote_data(symbol) or {}).get("quote_json") or {}
+        if usable(existing):
+            return True
+
+        stock = self.stock_repo.get_by_symbol(symbol)
+        if not stock:
+            return False
+        resolved = self._yahoo_symbol_for(symbol.upper(), (stock.get("exchange") or "").upper())
+        result = self.yahoo.get_historical_prices(resolved, period="5d", interval="1d")
+        closes = {}
+        for bar in result.prices or []:
+            try:
+                day = str(bar.date)
+                price = float(bar.close)
+                if day <= session and math.isfinite(price) and price > 0:
+                    closes[day] = price
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if session not in closes:
+            return False
+
+        # Re-read before saving; a newer concurrent quote always wins.
+        existing = (self.stock_data_repo.get_quote_data(symbol) or {}).get("quote_json") or {}
+        if usable(existing):
+            return True
+        old_stamp = parse_market_timestamp(existing.get("market_timestamp"))
+        if old_stamp is not None and old_stamp > cutoff:
+            return False
+        quote = dict(existing)
+        quote.setdefault("symbol", resolved)
+        quote.setdefault("company_name", stock.get("company_name") or symbol)
+        older = sorted(day for day in closes if day < session)
+        quote.update(current_price=closes[session],
+                     previous_close=closes[older[-1]] if older else None,
+                     market_timestamp=cutoff.isoformat())
+        self.stock_data_repo.save(symbol, {"quote_json": quote})
+        return True
+
+    @bounded_yahoo_run
     def refresh_benchmark_quote(self, symbol: str) -> Dict[str, Any]:
         """Refresh the cached quote for a benchmark index.
 

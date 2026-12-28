@@ -29,7 +29,7 @@ def test_coordinated_scheduler_does_not_register_duplicate_ingestion():
         scheduler.start_scheduler()
         assert [call.args for call in warm.call_args_list] == [("IN",), ("US",)]
     ids = {call.kwargs["id"] for call in fake.add_job.call_args_list}
-    assert ids == {"score_refresh", "alpha_prices_in", "alpha_prices_us", "india_top_picks", "usa_top_picks"}
+    assert ids == {"score_refresh", "alpha_prices_in", "alpha_prices_us", "india_top_picks", "usa_top_picks", "top_picks_retry_in", "top_picks_retry_us"}
     jobs = {call.kwargs["id"]: call.kwargs for call in fake.add_job.call_args_list}
     assert jobs["score_refresh"]["next_run_time"] < jobs["alpha_prices_in"]["next_run_time"]
     assert jobs["alpha_prices_in"]["next_run_time"] < jobs["alpha_prices_us"]["next_run_time"]
@@ -42,7 +42,7 @@ def test_coordinated_ranking_does_not_publish_legacy_nav():
     with patch.object(scheduler, "coordinated_automation", return_value=True), patch.object(scheduler, "DailyTopPicksService") as daily, patch.object(scheduler, "AlphaPortfolioService") as alpha, patch.object(scheduler, "PerformanceService") as perf:
         daily.return_value.generate_country.return_value = [{"symbol": "A"}]
         generate_india()
-        daily.return_value.generate_country.assert_called_once_with("IN", refresh_budget=0)
+        daily.return_value.generate_country.assert_called_once_with("IN", refresh_budget=0, quote_refresh_budget=0)
         alpha.return_value.reconcile_market.assert_not_called()
         perf.assert_not_called()
 

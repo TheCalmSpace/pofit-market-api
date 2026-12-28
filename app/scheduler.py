@@ -87,7 +87,7 @@ def generate_india():
 	print("=" * 80)
 	service = DailyTopPicksService()
 	with priority_market_data():
-		result = (service.generate_country("IN", refresh_budget=0)
+		result = (service.generate_country("IN", refresh_budget=0, quote_refresh_budget=0)
 			if coordinated_automation() else service.generate_country("IN"))
 	print(f"Generated {len(result)} India Top Picks")
 
@@ -126,7 +126,7 @@ def generate_usa():
 	print("=" * 80)
 	service = DailyTopPicksService()
 	with priority_market_data():
-		result = (service.generate_country("US", refresh_budget=0)
+		result = (service.generate_country("US", refresh_budget=0, quote_refresh_budget=0)
 			if coordinated_automation() else service.generate_country("US"))
 	print(f"Generated {len(result)} USA Top Picks")
 
@@ -156,6 +156,41 @@ def generate_usa():
 		print("Performance snapshot stored (US)")
 	except Exception:
 		logger.exception("Performance snapshot failed for US")
+
+
+def retry_daily_rankings(market: str):
+	"""Retry a missed/blocked morning cycle before the local market opens.
+
+	Reuse today's complete persisted ranking so a retry cannot select a
+	different basket simply because a provider request failed earlier.
+	"""
+	if not coordinated_automation():
+		return
+	try:
+		service = DailyTopPicksService()
+		rows = service.get_country(market, limit=50)
+		now = datetime.now(ZoneInfo("Asia/Kolkata"))
+		stamps = {row.get("generated_at") for row in rows}
+		stamp = None
+		if len(stamps) == 1 and None not in stamps:
+			stamp = datetime.fromisoformat(str(next(iter(stamps))).replace("Z", "+00:00"))
+		valid_today = (len(rows) == 50 and len({row.get("symbol") for row in rows}) == 50
+			and [row.get("rank") for row in rows] == list(range(1, 51))
+			and stamp is not None and stamp.tzinfo is not None
+			and stamp.astimezone(now.tzinfo).date() == now.date() and stamp <= now)
+		if not valid_today:
+			(generate_india if market == "IN" else generate_usa)()
+			return
+		alpha = AlphaPortfolioService()
+		if not alpha.audit_membership(market)["consistent"]:
+			logger.error("Alpha %s retry blocked by membership audit", market)
+			return
+		if {row["symbol"] for row in alpha.alpha_repo.get_all(market)} == {row["symbol"] for row in rows[:15]}:
+			return
+		alpha.reconcile_verified_market(market, rows)
+		logger.info("Alpha %s retry completed", market)
+	except Exception:
+		logger.exception("Alpha %s retry deferred; last valid portfolio preserved", market)
 
 
 def ingest_stock_data():
@@ -297,6 +332,10 @@ def start_scheduler():
 				replace_existing=True, coalesce=True, max_instances=1,
 				next_run_time=datetime.now(ZoneInfo("Asia/Kolkata")) + timedelta(minutes=startup_delay),
 				misfire_grace_time=1800)
+		for market, hour, minute in (("IN", 8, 45), ("US", 12, 30)):
+			scheduler.add_job(retry_daily_rankings, trigger="cron", hour=hour, minute=minute,
+				args=[market], id=f"top_picks_retry_{market.lower()}", replace_existing=True,
+				coalesce=True, max_instances=1, misfire_grace_time=300)
 	else:
 		scheduler.add_job(
 			sync_nse_universe,
