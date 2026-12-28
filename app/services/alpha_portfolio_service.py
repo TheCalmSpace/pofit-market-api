@@ -98,6 +98,24 @@ class AlphaPortfolioService:
         sessions = expected_sessions(market, completed_date_cutoff(market, now))
         if not sessions:
             raise ValueError("No completed Alpha session")
+        # A quote-only refresh may lack a trustworthy provider timestamp.
+        # Obtain genuine completed-session references for proposed entrants
+        # before attempting the existing atomic portfolio mutation.
+        missing = []
+        from app.services.yahoo_run_scope import priority_market_data
+        from app.services.egress_errors import EgressLimitError
+        with priority_market_data():
+            for symbol in picked:
+                if symbol in current_symbols:
+                    continue
+                try:
+                    if not self.market.ensure_alpha_entry_reference(symbol, market, sessions[-1], now):
+                        missing.append(symbol)
+                except EgressLimitError:
+                    raise
+                except Exception:
+                    self.logger.exception("Alpha %s entry reference failed for %s", market, symbol)
+                    missing.append(symbol)
         # Confirmed permanent exits get a vacancy-only repair before a normal
         # rebalance. An unavailable reference/ranking defers the whole change;
         # never silently discard a holding or immediately churn the replacement.
@@ -105,6 +123,8 @@ class AlphaPortfolioService:
         if recovery["status"] != "healthy":
             self.logger.info("Alpha vacancy recovery %s: %s", market, recovery)
             return len(current_symbols)
+        if missing:
+            raise RuntimeError(f"Alpha {market} awaiting completed reference prices: {', '.join(missing)}")
         # The RPC checks the latest ranking and official history again under
         # lock, then validates a provider-dated price for every new member.
         return self.alpha_repo.reconcile_verified(market, current_symbols, picked, sessions[-1])

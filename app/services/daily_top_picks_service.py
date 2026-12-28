@@ -118,6 +118,7 @@ class DailyTopPicksService:
         ranked: List[Dict[str, Any]] = []
         refreshes_used = 0
         refresh_failures = 0
+        ranking_read_failed = False
 
         # Build ordered universe: priority tiers first, then remaining by score age
         ordered_universe = self._order_universe_for_refresh(
@@ -194,6 +195,9 @@ class DailyTopPicksService:
                 score = published_score(payload)
 
                 if score is None:
+                    # A concurrent cache update is not a failed qualification.
+                    if payload.get("score_history_unverified") and symbol in current_holdings | prior_top_picks:
+                        ranking_read_failed = True
                     self.logger.warning("Skipping %s: no verified current-version score; refusing mixed-version ranking", symbol)
                     continue
 
@@ -214,6 +218,8 @@ class DailyTopPicksService:
                 )
 
             except Exception:
+                if symbol in current_holdings | prior_top_picks:
+                    ranking_read_failed = True
                 self.logger.exception("Skipping %s after an unexpected data-processing failure", symbol)
                 continue
 
@@ -224,9 +230,12 @@ class DailyTopPicksService:
         )
         print("=" * 80)
 
+        if ranking_read_failed:
+            self.logger.warning("Preserving %s ranking after a priority stock read failure", country)
+            return []
+
         ranked.sort(
-            key=lambda x: x["overall_score"],
-            reverse=True,
+            key=lambda x: (-x["overall_score"], x["symbol"]),
         )
 
         ranked = ranked[:top_n]
@@ -279,10 +288,9 @@ class DailyTopPicksService:
         if not rows:
             return []  # Preserve last-known-good ranking on an incomplete run.
 
-        self.repository.replace_country(
-            country=country,
-            rows=rows,
-        )
+        if self.repository.replace_country(country=country, rows=rows) is False:
+            self.logger.warning("Preserving previous complete %s ranking", country)
+            return []
 
         return rows
 

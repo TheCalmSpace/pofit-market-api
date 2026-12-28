@@ -69,6 +69,8 @@ def test_verified_rebalance_passes_full_set_once_without_legacy_writes():
     service = AlphaPortfolioService.__new__(AlphaPortfolioService)
     service.alpha_repo = MagicMock()
     service.logger = MagicMock()
+    service.market = MagicMock()
+    service.market.ensure_alpha_entry_reference.return_value = True
     current = [{"symbol": f"A{i}"} for i in range(15)]
     picks = [{"symbol": f"B{i}"} for i in range(15)]
     service.alpha_repo.get_all.return_value = current
@@ -132,6 +134,8 @@ def test_vacancy_recovery_never_churns_or_partially_mutates(market, status):
     from app.services.alpha_portfolio_service import AlphaPortfolioService
     service = AlphaPortfolioService.__new__(AlphaPortfolioService)
     service.alpha_repo, service.logger = MagicMock(), MagicMock()
+    service.market = MagicMock()
+    service.market.ensure_alpha_entry_reference.return_value = True
     holdings = [{"symbol": f"A{i}"} for i in range(15)]
     picks = [{"symbol": f"B{i}"} for i in range(15)]
     service.alpha_repo.get_all.return_value = holdings
@@ -299,3 +303,23 @@ def test_us_rolling_periods_start_only_after_verified_cprx_exit():
         assert reporting.get_verified_report("US", "verified-forward")["date_start"] == "2026-12-28"
         assert reporting.get_verified_report("US", "1m")["date_start"] == "2026-12-31"
         assert reporting.get_verified_report("US", "6m")["status"] == "not_available"
+
+
+@pytest.mark.parametrize("market,now", [
+    ("IN", datetime(2026, 12, 28, 2, tzinfo=timezone.utc)),
+    ("US", datetime(2026, 12, 28, 4, tzinfo=timezone.utc)),
+])
+def test_missing_candidate_reference_preserves_membership(market, now):
+    from app.services.alpha_portfolio_service import AlphaPortfolioService
+    service = AlphaPortfolioService.__new__(AlphaPortfolioService)
+    service.alpha_repo, service.market, service.logger = MagicMock(), MagicMock(), MagicMock()
+    current = [{"symbol": f"A{i}"} for i in range(15)]
+    picks = current[:-1] + [{"symbol": "NEW"}]
+    service.alpha_repo.get_all.return_value = current
+    service.market.ensure_alpha_entry_reference.return_value = False
+    service.alpha_repo.recover_inactive.return_value = {"status": "healthy", "holdings": 15}
+    with pytest.raises(RuntimeError, match="NEW"):
+        service.reconcile_verified_market(market, picks, now)
+    service.market.ensure_alpha_entry_reference.assert_called_once_with("NEW", market, "2026-12-24", now)
+    service.alpha_repo.reconcile_verified.assert_not_called()
+    service.alpha_repo.delete.assert_not_called()
