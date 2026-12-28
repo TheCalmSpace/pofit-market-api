@@ -11,6 +11,7 @@ from app.services.yahoo_egress import create_yahoo_service, EgressLimitError
 from app.services.alpha_close_dates import completed_date_cutoff, session_cutoff_timestamp, inception_timestamp, OFFICIAL_ALPHA_INCEPTION
 from app.repositories.alpha_history_repository import AlphaHistoryRepository
 from app.services.alpha_membership_audit import replay_symbols
+from app.services.alpha_verified_reconstruction import expected_sessions
 from app.utils.symbol import resolve_yahoo_symbol
 
 logger = logging.getLogger(__name__)
@@ -138,6 +139,20 @@ class AlphaPriceService:
             )
             active = replay_symbols(prior)
             symbols = sorted(symbols | active)
+            # Keep currently active and just-removed holdings first. Also
+            # refresh original-only Indian holdings every session instead of
+            # relying on the capped historical recovery batch to catch up.
+            if market == "IN":
+                try:
+                    official_days = expected_sessions(market, date.fromisoformat(session))
+                    if official_days:
+                        inception = AlphaHistoryRepository().get_events_before(
+                            market, session_cutoff_timestamp(market, date.fromisoformat(official_days[0])),
+                            since=inception_timestamp(market),
+                        )
+                        symbols.extend(sorted(replay_symbols(inception) - set(symbols)))
+                except ValueError:
+                    logger.warning("Original close acquisition is outside the verified calendar")
             if not symbols:
                 report["missing"].append("no_holdings")
                 return report

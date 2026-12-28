@@ -66,14 +66,20 @@ def test_alpha_close_job_includes_removed_holdings_and_excludes_open_session():
     svc._resolve_symbol = lambda s: s
     with patch("app.services.alpha_price_service.supabase") as db, patch("app.services.alpha_price_service.AlphaHistoryRepository") as history:
         db.table.return_value.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[{"symbol": "NEW"}])
-        history.return_value.get_events_before.return_value = [{"symbol": "OLD", "action": "ADD"}]
+        history.return_value.get_events_before.side_effect = [
+            [{"symbol": "OLD", "action": "ADD"}],
+            [{"symbol": "ORIGINAL", "action": "ADD"}],
+        ]
         report = svc.refresh_recent_market("IN", datetime(2026, 12, 23, 9, tzinfo=timezone.utc))
-    history.return_value.get_events_before.assert_called_once_with(
-        "IN", "2026-12-21T15:30:00+05:30", since="2026-09-12T00:00:00+05:30"
-    )
+    assert [call.args[1] for call in history.return_value.get_events_before.call_args_list] == [
+        "2026-12-21T15:30:00+05:30", "2026-09-15T15:30:00+05:30"
+    ]
     assert report["session"] == "2026-12-22"
     assert report["previous_session"] == "2026-12-21"
-    assert set(report["covered"]) == {"^NSEI", "NEW", "OLD"}
+    assert set(report["covered"]) == {"^NSEI", "NEW", "OLD", "ORIGINAL"}
+    assert [call.args[0] for call in svc.yahoo.get_historical_prices.call_args_list] == [
+        "^NSEI", "NEW", "OLD", "ORIGINAL"
+    ]
     for call in svc.price_service.store_prices.call_args_list:
         assert call.kwargs["source"] == "yahoo_alpha_daily"
         assert all(b["date"] <= "2026-12-22" for b in call.args[1])

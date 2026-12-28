@@ -252,6 +252,37 @@ def reconstruct_us_inception_without_cprx(official, prices):
             "price_basis": "unadjusted_close_price_return"}
 
 
+def latest_verified_prefix(market, end, events, prices, result, *, forward=False):
+    """Recover only a contiguous verified prefix before a missing close.
+
+    A late or temporarily unavailable price cannot erase all prior verified
+    performance. Structural/calendar/membership failures remain fail-closed.
+    """
+    if result.get("status") == "blocked" and result.get("reason") == "missing_benchmark_sessions":
+        missing = result.get("missing_benchmark", [])
+    elif result.get("status") == "audit_only" and result.get("rebalanced", {}).get("status") == "incomplete":
+        missing = [day for days in result["rebalanced"]["missing_prices"].values() for day in days]
+    else:
+        return None
+    if not missing:
+        return None
+    sessions = expected_sessions(market, end)
+    previous = [day for day in sessions if day < min(missing)
+                and positive_close(prices, BENCHMARKS[market], day) is not None]
+    if len(previous) < 2:
+        return None
+    last = previous[-1]
+    close = session_close(market, last)
+    earlier_events = [e for e in events
+                      if datetime.fromisoformat(str(e["performed_at"]).replace("Z", "+00:00")) <= close]
+    prefix = (reconstruct_us_forward(date.fromisoformat(last), earlier_events, prices)
+              if forward else reconstruct(market, date.fromisoformat(last), earlier_events, prices))
+    if prefix.get("status") != "audit_only" or prefix.get("rebalanced", {}).get("status") != "calculated":
+        return None
+    prefix["awaiting_through"] = sessions[-1]
+    return prefix
+
+
 def audit_cached_market(market, now=None):
     """Read the existing verified cache only; no provider calls or NAV writes."""
     from datetime import timezone
@@ -303,8 +334,15 @@ def audit_cached_market(market, now=None):
                 break
             offset += 1000
     result = reconstruct(market, cutoff, events, prices, final_holdings=holdings)
+    if market == "IN":
+        prefix = latest_verified_prefix(market, cutoff, events, prices, result)
+        if prefix:
+            result["latest_verified"] = prefix
     if market == "US":
         result["forward"] = reconstruct_us_forward(cutoff, events, prices, final_holdings=holdings)
+        prefix = latest_verified_prefix(market, cutoff, events, prices, result["forward"], forward=True)
+        if prefix:
+            result["forward"]["latest_verified"] = prefix
         result["reconstructed_inception"] = reconstruct_us_inception_without_cprx(result, prices)
     return result
 
@@ -320,6 +358,8 @@ def summarize_audit(result):
             basket = result[name]
             summary[name] = {"status": basket["status"],
                              "missing_closes": sum(map(len, basket["missing_prices"].values()))}
+    if "latest_verified" in result:
+        summary["latest_verified_through"] = result["latest_verified"]["end"]
     if "forward" in result:
         summary["forward"] = summarize_audit(result["forward"])
     if "reconstructed_inception" in result:
