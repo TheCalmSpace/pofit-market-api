@@ -1,9 +1,10 @@
-"""The same v2 view must work for old and newly calculated source scores."""
+"""The same current-version view must work for old and newly calculated source scores."""
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
 from app.services.published_score import calibrated_growth_component, published_score
 from app.services.score_service import ScoreService
+from app.services.score_integrity import MODEL_VERSION, score_components
 from app.models.metrics import MetricsResponse
 from app.services.alpha_score_view import with_latest_scores
 
@@ -14,7 +15,9 @@ def source_cache(cagr=50, model_version="v1"):
         quality={"average_roe": .20}, financial_strength={"current_ratio": 2},
         valuation={"pe": 20},
     )
-    score = ScoreService().build_score(metrics).model_dump()
+    raw = metrics.model_dump()
+    values, coverage = score_components(raw, legacy_version=model_version or "v1")
+    score = ScoreService.from_components(raw, values, coverage).model_dump()
     score["model_version"] = model_version
     return {"symbol": "ABC", "score_json": score, "metrics_json": metrics.model_dump(),
             "score_calculated_at": "2026-12-24T00:00:00+00:00"}
@@ -32,7 +35,7 @@ def test_projection_preserves_source_components_timestamps_and_grade():
     cached = source_cache()
     before = deepcopy(cached)
     current = published_score(cached)
-    assert current["model_version"] == "v2"
+    assert current["model_version"] == MODEL_VERSION
     assert current["growth_score"] == 95
     assert abs(current["overall_score"] - (before["score_json"]["overall_score"] - 1.5)) <= .01
     assert current["grade"] == ScoreService._grade(current["overall_score"])
@@ -45,7 +48,7 @@ def test_projection_preserves_source_components_timestamps_and_grade():
 
 def test_legacy_unversioned_rows_convert_only_when_reconciled():
     cached = source_cache(model_version=None)
-    assert published_score(cached)["model_version"] == "v2"
+    assert published_score(cached)["model_version"] == MODEL_VERSION
     cached["metrics_json"]["growth"]["revenue_cagr_3y"] = 5
     assert published_score(cached) is None
 
@@ -62,7 +65,7 @@ def test_missing_growth_not_reconstructed_and_true_zero_unchanged():
         assert published_score(missing) is None
 
 
-def test_unverified_nonfinite_or_mismatched_scores_never_rank_as_v2():
+def test_unverified_nonfinite_or_mismatched_scores_never_rank_as_current():
     for field, value in (("overall_score", 99), ("quality_score", float("inf")),
                          ("growth_score", True), ("model_version", "unknown")):
         cached = source_cache()
@@ -75,7 +78,7 @@ def test_alpha_uses_same_projection_without_mutating_entry_data():
     holdings = [{"symbol": "ABC", "entry_price": 100, "overall_score": 70}]
     before = deepcopy(holdings)
     alpha = with_latest_scores(holdings, [cached], datetime(2026, 12, 27, tzinfo=timezone.utc))[0]
-    assert alpha["score_model_version"] == "v2"
+    assert alpha["score_model_version"] == MODEL_VERSION
     assert alpha["overall_score"] == published_score(cached)["overall_score"]
     assert alpha["growth_score"] == 95
     assert alpha["entry_price"] == 100
@@ -91,7 +94,7 @@ def test_research_view_uses_same_version_and_does_not_freshen_source():
     response = ScoreResponse(**{**cached["score_json"], "calculated_at": cached["score_calculated_at"],
                                 "data_quality_status": "stale"})
     result = _annotate_growth(response, cached)
-    assert result.model_version == "v2"
+    assert result.model_version == MODEL_VERSION
     assert result.overall_score == published_score(cached)["overall_score"]
     assert result.growth_score == 95
     assert result.data_quality_status == "stale"
@@ -99,7 +102,7 @@ def test_research_view_uses_same_version_and_does_not_freshen_source():
 
     missing = source_cache(cagr=None)
     result = _annotate_growth(ScoreResponse(**missing["score_json"]), missing)
-    assert result.model_version == "v2"
+    assert result.model_version == MODEL_VERSION
     assert result.growth_score is None
     assert result.growth_input_count == 0
     assert result.summary.growth == "Unavailable"

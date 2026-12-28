@@ -11,6 +11,7 @@ from app.dependencies import get_optional_authenticated_user
 from app.repositories.stock_repository import StockRepository
 from app.repositories.stock_data_repository import StockDataRepository
 from app.services.metrics_service import MetricsService
+from app.services.score_integrity import corrected_cached_metrics
 from app.services.yahoo_service import (
     MarketDataUnavailableError,
     SymbolNotFoundError,
@@ -32,7 +33,7 @@ def get_metrics(symbol: str):
         cached = stock_data_repo.get_research_section(symbol.upper(), "metrics_json")
         if cached and cached.get("metrics_json") is not None:
             try:
-                return MetricsResponse(**cached["metrics_json"])
+                return MetricsResponse(**corrected_cached_metrics(cached["metrics_json"], cached.get("financial_history_json")))
             except Exception:
                 pass
     except Exception:
@@ -58,7 +59,7 @@ def get_metrics(symbol: str):
             cached_fb = stock_data_repo.get_research_section(symbol.upper(), "metrics_json")
             if cached_fb and cached_fb.get("metrics_json") is not None:
                 try:
-                    return MetricsResponse(**cached_fb["metrics_json"])
+                    return MetricsResponse(**corrected_cached_metrics(cached_fb["metrics_json"], cached_fb.get("financial_history_json")))
                 except Exception:
                     pass
         except Exception:

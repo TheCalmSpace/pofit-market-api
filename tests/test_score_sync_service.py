@@ -84,7 +84,7 @@ class TestScoreSyncService:
             "stock_id,calculated_at"
         )
 
-    def test_missing_model_version_uses_main_score_model_version(self):
+    def test_missing_model_version_keeps_legacy_version(self):
         main = MagicMock()
         personal = MagicMock()
         main.table.return_value.select.return_value.execute.return_value.data = [
@@ -100,7 +100,7 @@ class TestScoreSyncService:
 
         assert report.synced == 1
         payload = personal.table.return_value.upsert.call_args.args[0]
-        assert payload["model_version"] == ScoreService.MODEL_VERSION
+        assert payload["model_version"] == "v1"
 
     def test_missing_score_json_is_skipped(self):
         main = MagicMock()

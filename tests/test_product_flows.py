@@ -256,7 +256,7 @@ class TestAuthenticatedProductRoutes:
                 "eligibility_json": {"financials_complete": True},
                 "score_json": {
                     "overall_score": float(50 - index),
-                    "model_version": "v2",
+                    "model_version": "v3",
                     "growth_score": float(50 - index),
                     "quality_score": float(50 - index),
                     "financial_strength_score": float(50 - index),

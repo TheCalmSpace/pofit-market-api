@@ -278,17 +278,19 @@ def test_optional_quote_uses_same_run_and_never_claims_financial_job():
     worker.market_service.refresh_quote.assert_not_called()
 
 
-def test_non_finite_growth_inputs_do_not_enter_v1_average():
-    from app.models.metrics import GrowthMetrics
+def test_non_finite_growth_inputs_do_not_enter_legacy_or_current_average():
+    from app.models.metrics import GrowthMetrics, MetricsResponse
     from app.services.score_service import ScoreService
+    from app.services.score_integrity import score_components
     from app.services.growth_coverage import growth_coverage
     from app.utils.math_utils import calculate_cagr
 
     growth = GrowthMetrics(revenue_cagr_3y=12.5, eps_cagr_3y=float("inf"),
                            free_cash_flow_cagr_3y=float("nan"))
-    # _growth_score only consumes growth metrics; use a lightweight fixture.
-    from types import SimpleNamespace
-    assert ScoreService()._growth_score(SimpleNamespace(growth=growth)) == 50
+    metrics = MetricsResponse(symbol="ABC", growth=growth, quality={}, financial_strength={}, valuation={})
+    legacy, _ = score_components(metrics.model_dump(), legacy_version="v1")
+    assert legacy["growth_score"] == 50
+    assert ScoreService().build_score(metrics).growth_score == 45
     assert growth_coverage({"growth": growth.model_dump()})["growth_input_count"] == 1
     assert calculate_cagr(100, float("inf"), 3) is None
     assert calculate_cagr(float("nan"), 110, 3) is None

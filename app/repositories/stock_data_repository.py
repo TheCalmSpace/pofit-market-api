@@ -1,6 +1,7 @@
 from typing import Any, Dict, Optional, List
 
 from app.core.supabase import supabase
+from app.services.score_integrity import needs_equity_history
 from app.utils.postgrest import (
     SYMBOL_BATCH_SIZE,
     batched,
@@ -40,7 +41,21 @@ class StockDataRepository:
             .limit(1)
             .execute()
         )
-        return result.data[0] if result.data else None
+        row = result.data[0] if result.data else None
+        if section == "metrics_json" and row and needs_equity_history(row):
+            # Read the metrics and legacy evidence from the same row snapshot;
+            # current-version metrics retain the original minimal one-read path.
+            try:
+                legacy = (supabase.table("stock_data")
+                          .select("symbol,metrics_json,financial_history_json")
+                          .eq("symbol", symbol.upper()).limit(1).execute().data or [])
+                if legacy:
+                    return legacy[0]
+            except Exception:
+                # Keep valid cached metrics visible even if supplemental
+                # historical evidence is temporarily inaccessible.
+                pass
+        return row
 
     def get_many(self, symbols: List[str]) -> List[Dict[str, Any]]:
         """Return cached stock_data for multiple symbols.
@@ -141,7 +156,7 @@ class StockDataRepository:
         for batch in batched(normalized_unique_symbols(symbols), SYMBOL_BATCH_SIZE):
             response = (
                 supabase.table("stock_data")
-                .select("symbol,score_json,score_calculated_at,metrics_json")
+                .select("symbol,score_json,score_calculated_at,metrics_json,financial_history_json")
                 .in_("symbol", batch)
                 .execute()
             )
@@ -184,6 +199,24 @@ class StockDataRepository:
 
             results.extend(result.data or [])
 
+        # Only legacy rows need a supplemental history read. Newly refreshed
+        # scores carry the exact-year basis, so routine traffic declines over time.
+        legacy = {row["symbol"]: row for row in results
+                  if row.get("symbol") and isinstance(row.get("score_json"), dict)
+                  and needs_equity_history(row)}
+        for batch in batched(list(legacy), SYMBOL_BATCH_SIZE):
+            history = (supabase.table("stock_data")
+                       .select("symbol,financial_history_json,score_calculated_at,updated_at").in_("symbol", batch)
+                       .execute().data or [])
+            for row in history:
+                old = legacy.get(row.get("symbol"))
+                # A concurrent full refresh must not mix statements from one
+                # calculation with the metrics/timestamp of another.
+                if old is not None and all(old.get(k) == row.get(k) for k in ("score_calculated_at", "updated_at")):
+                    old["financial_history_json"] = row.get("financial_history_json")
+            for symbol in batch:
+                if "financial_history_json" not in legacy[symbol]:
+                    legacy[symbol]["score_history_unverified"] = True
         return results
 
     def get_quote_data(self, symbol: str) -> Optional[Dict[str, Any]]:
@@ -260,7 +293,7 @@ class StockDataRepository:
         """
         result = (
             supabase.table("stock_data")
-            .select("symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at, metrics_json")
+            .select("symbol, eligibility_json, score_json, cache_status, updated_at, score_calculated_at, metrics_json, financial_history_json")
             .eq("symbol", symbol.upper())
             .limit(1)
             .execute()

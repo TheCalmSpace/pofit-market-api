@@ -16,6 +16,7 @@ These tests pin the bounded behaviour:
 from unittest.mock import MagicMock
 
 from app.services.daily_top_picks_service import DailyTopPicksService
+from app.services.score_integrity import MODEL_VERSION
 
 
 ELIGIBLE = {"financials_complete": True}
@@ -26,7 +27,7 @@ def score_payload(value):
         "eligibility_json": dict(ELIGIBLE),
         "score_json": {
             "overall_score": value,
-            "model_version": "v2",
+            "model_version": MODEL_VERSION,
             "growth_score": value,
             "quality_score": value,
             "financial_strength_score": value,
@@ -215,10 +216,16 @@ class TestEligibilityIsUnchanged:
 def test_ranking_projects_v1_and_rejects_mismatched_legacy_scores():
     legacy = score_payload(50.0)
     legacy["score_json"].update(model_version="v1", growth_score=100.0, overall_score=65.0)
-    legacy["metrics_json"] = {"growth": {"revenue_cagr_3y": 50}}
+    legacy["metrics_json"] = {"growth": {"revenue_cagr_3y": 50},
+                              "quality": {"average_roe": .125},
+                              "financial_strength": {"current_ratio": 1.5},
+                              "valuation": {"pe": 30}}
     broken = score_payload(99.0)
     broken["score_json"]["model_version"] = "v1"
-    broken["metrics_json"] = {"growth": {"revenue_cagr_3y": 1}}
+    broken["metrics_json"] = {"growth": {"revenue_cagr_3y": 1},
+                              "quality": {"average_roe": .25},
+                              "financial_strength": {"current_ratio": 3},
+                              "valuation": {"pe": 10}}
     service, _ = build_service(3, cached=[
         {"symbol": "S000", **legacy},
         {"symbol": "S001", **score_payload(64.0)},

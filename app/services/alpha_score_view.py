@@ -41,8 +41,11 @@ def with_latest_scores(holdings, cached_rows, now=None):
             row.update({field: score[field] for field in SCORE_FIELDS})
             row["score_model_version"] = score.get("model_version")
             row.update(growth_coverage(latest.get("metrics_json")))
-            if row["growth_input_status"] == "missing":
-                row["growth_score"] = None
+            row["pillar_input_coverage"] = score.get("pillar_input_coverage", {})
+            for field in SCORE_FIELDS[1:]:
+                if (row["pillar_input_coverage"].get(field, {}).get("status") == "missing"
+                        or (field == "growth_score" and row["growth_input_status"] == "missing")):
+                    row[field] = None
             row["score_calculated_at"] = timestamp.isoformat()
             row["score_status"] = "stale" if now - timestamp > timedelta(days=7) else "fresh"
         else:
