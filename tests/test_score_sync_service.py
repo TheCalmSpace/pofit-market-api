@@ -84,7 +84,7 @@ class TestScoreSyncService:
             "stock_id,calculated_at"
         )
 
-    def test_missing_model_version_uses_main_score_model_version(self):
+    def test_missing_model_version_keeps_legacy_version(self):
         main = MagicMock()
         personal = MagicMock()
         main.table.return_value.select.return_value.execute.return_value.data = [

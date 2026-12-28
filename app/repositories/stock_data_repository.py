@@ -36,12 +36,26 @@ class StockDataRepository:
             raise ValueError("Unknown research section")
         result = (
             supabase.table("stock_data")
-            .select(f"symbol,{section},financial_history_json" if section == "metrics_json" else f"symbol,{section}")
+            .select(f"symbol,{section}")
             .eq("symbol", symbol.upper())
             .limit(1)
             .execute()
         )
-        return result.data[0] if result.data else None
+        row = result.data[0] if result.data else None
+        if section == "metrics_json" and row and needs_equity_history(row):
+            # Read the metrics and legacy evidence from the same row snapshot;
+            # current-version metrics retain the original minimal one-read path.
+            try:
+                legacy = (supabase.table("stock_data")
+                          .select("symbol,metrics_json,financial_history_json")
+                          .eq("symbol", symbol.upper()).limit(1).execute().data or [])
+                if legacy:
+                    return legacy[0]
+            except Exception:
+                # Keep valid cached metrics visible even if supplemental
+                # historical evidence is temporarily inaccessible.
+                pass
+        return row
 
     def get_many(self, symbols: List[str]) -> List[Dict[str, Any]]:
         """Return cached stock_data for multiple symbols.

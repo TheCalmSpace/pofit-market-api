@@ -144,3 +144,34 @@ def test_repository_fetches_only_legacy_histories_and_checks_generation(mock_sup
     history_query.in_.assert_called_once_with("symbol", ["OLD"])
     assert result[0]["financial_history_json"] == h
     assert "score_history_unverified" not in result[0]
+
+@patch("app.repositories.stock_data_repository.supabase")
+def test_legacy_metrics_fetch_same_row_evidence_without_affecting_current_fast_path(mock_supabase):
+    from app.repositories.stock_data_repository import StockDataRepository
+    old = cache_for("OLD", financial_strength={"equity_growth_3y": 10})
+    h = history((2025, 133.1), (2022, 100))
+    first = MagicMock()
+    first.eq.return_value.limit.return_value.execute.return_value.data = [
+        {"symbol": "OLD", "metrics_json": old["metrics_json"]}]
+    second = MagicMock()
+    second.eq.return_value.limit.return_value.execute.return_value.data = [
+        {"symbol": "OLD", "metrics_json": old["metrics_json"], "financial_history_json": h}]
+    mock_supabase.table.return_value.select.side_effect = [first, second]
+    result = StockDataRepository().get_research_section("OLD", "metrics_json")
+    assert result["financial_history_json"] == h
+    assert mock_supabase.table.return_value.select.call_count == 2
+
+@patch("app.repositories.stock_data_repository.supabase")
+def test_concurrent_newer_history_is_not_combined_with_old_score(mock_supabase):
+    from app.repositories.stock_data_repository import StockDataRepository
+    row = cache_for("OLD", financial_strength={"equity_growth_3y": 10})
+    row.pop("financial_history_json")
+    query, evidence = MagicMock(), MagicMock()
+    query.or_.return_value.execute.return_value.data = [row]
+    evidence.in_.return_value.execute.return_value.data = [
+        {"symbol": "OLD", "score_calculated_at": "2026-12-25T00:00:00+00:00",
+         "financial_history_json": history((2025, 133.1), (2022, 100))}]
+    mock_supabase.table.return_value.select.side_effect = [query, evidence]
+    [result] = StockDataRepository().get_many_for_top_picks(["OLD"])
+    assert result["score_history_unverified"] is True
+    assert published_score(result) is None
