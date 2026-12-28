@@ -104,6 +104,12 @@ def _fair_due_rows(rows, country_by_symbol, alpha_symbols, now, attempted, limit
 
 
 
+def _new_listing_priority(stock, now):
+    """Prioritize a recent catalogue insertion, not a guessed IPO date."""
+    discovered = parse_market_timestamp(stock.get("created_at"))
+    return 1 if discovered is not None and now - timedelta(days=7) <= discovered <= now else 5
+
+
 def _incomplete_retry_delay(row, has_score, is_alpha):
     """Back off repeated missing fundamentals, not transient transport errors."""
     row = row or {}
@@ -196,17 +202,23 @@ class ScoreRefreshWorker:
 
         existing = paged_rows("score_refresh_queue",
             "symbol,attempts,status,priority,last_attempt_at,next_retry_at,created_at,last_success_at,failure_reason")
-        active = paged_rows("stocks", "symbol,country", active=True)
+        active = paged_rows("stocks", "symbol,country,created_at", active=True)
         missing = sorted(active.keys() - existing.keys())
+        now = datetime.now(timezone.utc)
         for batch in batched(missing, 200):
             supabase.table("score_refresh_queue").upsert(
                 [{"symbol": symbol} for symbol in batch],
                 on_conflict="symbol", ignore_duplicates=True, returning="minimal",
             ).execute()
-        now = datetime.now(timezone.utc).isoformat()
         for symbol in missing:
             existing[symbol] = {"symbol": symbol, "status": "pending", "attempts": 0,
-                                "priority": 5, "created_at": now}
+                                "priority": 5, "created_at": now.isoformat()}
+        # Newly discovered stocks should not wait behind thousands of never-
+        # attempted jobs. Do not alter existing retry times or Alpha priority.
+        for symbol, row in active.items():
+            job = existing[symbol]
+            if not job.get("last_attempt_at") and not job.get("attempts"):
+                job["priority"] = min(job.get("priority") or 5, _new_listing_priority(row, now))
         self._queue_rows = existing
         self._active_countries = {symbol: row.get("country") or "OTHER"
                                   for symbol, row in active.items()}

@@ -54,3 +54,15 @@ def test_prepared_worker_does_not_fetch_queue_again_and_skips_attempted():
         worker._attempted_in_run.update(["IN1","US1"])
         assert worker.get_pending_symbols(2) == ["IN2"]
         db.table.assert_not_called()
+
+
+def test_recent_listing_priority_does_not_change_market_fairness():
+    from app.services.score_refresh_worker import _new_listing_priority
+    assert _new_listing_priority({"created_at": NOW.isoformat()}, NOW) == 1
+    assert _new_listing_priority({"created_at": (NOW - timedelta(days=8)).isoformat()}, NOW) == 5
+    assert _new_listing_priority({"created_at": (NOW + timedelta(days=1)).isoformat()}, NOW) == 5
+    assert _new_listing_priority({}, NOW) == 5
+    rows = [job("INDIAOLD", priority=5), job("INDIANEW", priority=1),
+            job("USOLD", priority=5), job("USNEW", priority=1)]
+    country = {"INDIAOLD": "IN", "INDIANEW": "IN", "USOLD": "US", "USNEW": "US"}
+    assert select(rows, country, limit=4) == ["INDIANEW", "USNEW", "INDIAOLD", "USOLD"]
