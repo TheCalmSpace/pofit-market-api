@@ -41,13 +41,19 @@ def test_india_report_excess_units_warning_and_no_legacy_read(monkeypatch):
         legacy.get_latest.assert_not_called()
 
 
-def test_incomplete_or_unapproved_period_does_not_publish():
+def test_independent_baskets_and_full_period_coverage():
     with patch.object(reporting, "_reports", {}):
         r = result_with_gap()
         reporting.record_verified_audit("IN", r)
-        assert reporting.get_verified_report("IN", "1m")["status"] == "not_available"
+        assert reporting.get_verified_report("IN", "1m")["status"] == "available"
+        assert reporting.get_verified_report("IN", "6m")["status"] == "not_available"
         assert reporting.get_verified_report("US", "since-inception")["portfolio_return"] is None
         r["original"]["status"] = "incomplete"
+        reporting.record_verified_audit("IN", r)
+        partial = reporting.get_verified_report("IN", "since-inception")
+        assert partial["status"] == "available" and partial["original_portfolio_return"] is None
+        assert "Original portfolio comparison is unavailable" in partial["coverage_warning"]
+        r["rebalanced"]["status"] = "incomplete"
         reporting.record_verified_audit("IN", r)
         assert reporting.get_verified_report("IN", "since-inception")["status"] == "not_available"
 
@@ -219,3 +225,77 @@ def test_startup_audit_error_does_not_stop_api_or_publish_unverified_values():
         assert scheduler._alpha_audit_heartbeat["IN"]["reason"] == "cache_audit_error"
         assert scheduler._alpha_audit_heartbeat["US"]["reason"] == "cache_audit_error"
         provider.assert_not_called()
+
+
+def test_rolling_month_uses_verified_previous_close_and_rebases_both_navs():
+    r = result_with_gap()
+    report = reporting.build_verified_report("IN", r, "1m")
+    # Oct 9 is the actual trailing baseline; the portfolio began Sep 15.
+    assert report["date_start"] == "2026-10-09"
+    assert report["date_end"] == "2026-11-09"
+    assert isclose(report["portfolio_return"], -.1)
+    assert isclose(report["benchmark_return"], .1)
+    assert isclose(report["alpha"], -20)
+    assert not report["daily_complete"]
+    assert reporting.build_verified_report("IN", r, "3m") is None
+
+
+def test_rebalanced_verified_prefix_is_dated_and_not_fabricated():
+    from app.services.alpha_verified_reconstruction import latest_verified_prefix
+    end = date(2026, 12, 28)
+    days = [d for d in expected_sessions("IN", end) if d != "2026-11-08"]
+    prices = {"^NSEI": {d: 100 for d in days}, "A": {d: 102 for d in days[:-1]}}
+    events = [{"id": 1, "symbol": "A", "action": "ADD",
+               "performed_at": "2026-09-13T00:00:00+00:00"}]
+    result = reconstruct("IN", end, events, prices)
+    assert result["rebalanced"]["status"] == "incomplete"
+    result["latest_verified"] = latest_verified_prefix("IN", end, events, prices, result)
+    with patch.object(reporting, "_reports", {}):
+        reporting.record_verified_audit("IN", result)
+        report = reporting.get_verified_report("IN", "since-inception")
+        assert report["date_end"] == "2026-12-24"
+        assert report["verified_cumulative"]
+        assert "2026-12-28 is incomplete" in report["coverage_warning"]
+        assert reporting.get_verified_report("IN", "1m")["date_end"] == "2026-12-24"
+        reporting.record_verified_audit("IN", {"market": "IN", "status": "blocked", "reason": "membership_mismatch"})
+        assert reporting.get_verified_report("IN", "since-inception")["status"] == "not_available"
+
+
+def test_missing_benchmark_prefix_does_not_skip_gap():
+    from app.services.alpha_verified_reconstruction import latest_verified_prefix
+    end = date(2026, 12, 28)
+    days = [d for d in expected_sessions("IN", end) if d != "2026-11-08"]
+    prices = {"^NSEI": {d: 100 for d in days if d != "2026-12-22"},
+              "A": {d: 100 for d in days}}
+    events = [{"id": 1, "symbol": "A", "action": "ADD",
+               "performed_at": "2026-09-13T00:00:00+00:00"}]
+    result = reconstruct("IN", end, events, prices)
+    prefix = latest_verified_prefix("IN", end, events, prices, result)
+    assert prefix["end"] == "2026-12-21"
+    assert prefix["awaiting_through"] == "2026-12-28"
+
+
+def test_us_rolling_periods_start_only_after_verified_cprx_exit():
+    from app.services.alpha_verified_reconstruction import reconstruct_us_forward
+    end = date(2027, 2, 1)
+    days = expected_sessions("US", end)
+    symbols = [f"A{i}" for i in range(14)]
+    events = [{"id": i + 1, "symbol": symbol, "action": "ADD",
+               "performed_at": "2026-09-13T00:00:00+00:00"}
+              for i, symbol in enumerate([*symbols, "CPRX"])]
+    events.extend([
+        {"id": 16, "symbol": "CPRX", "action": "REMOVE",
+         "performed_at": "2026-12-27T16:40:00+00:00"},
+        {"id": 17, "symbol": "NEW", "action": "ADD",
+         "performed_at": "2026-12-27T16:40:00+00:00"},
+    ])
+    prices = {"^IXIC": {day: 100 for day in days},
+              **{s: {day: 100 for day in days} for s in [*symbols, "NEW"]}}
+    forward = reconstruct_us_forward(end, events, prices)
+    assert forward["baseline_date"] == "2026-12-28"
+    with patch.object(reporting, "_reports", {}):
+        reporting.record_verified_audit("US", {"market": "US", "forward": forward})
+        assert reporting.get_verified_report("US", "since-inception")["status"] == "not_available"
+        assert reporting.get_verified_report("US", "verified-forward")["date_start"] == "2026-12-28"
+        assert reporting.get_verified_report("US", "1m")["date_start"] == "2026-12-31"
+        assert reporting.get_verified_report("US", "6m")["status"] == "not_available"
