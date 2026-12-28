@@ -33,6 +33,7 @@ class FinancialStrengthMetrics(BaseModel):
     debt_trend: Optional[str] = None
 
     equity_growth_3y: Optional[float] = None
+    equity_growth_basis: Optional[str] = None
 
     current_ratio: Optional[float] = None
 

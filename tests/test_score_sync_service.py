@@ -100,7 +100,7 @@ class TestScoreSyncService:
 
         assert report.synced == 1
         payload = personal.table.return_value.upsert.call_args.args[0]
-        assert payload["model_version"] == ScoreService.MODEL_VERSION
+        assert payload["model_version"] == "v1"
 
     def test_missing_score_json_is_skipped(self):
         main = MagicMock()

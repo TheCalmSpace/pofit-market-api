@@ -194,7 +194,7 @@ class DailyTopPicksService:
                 score = published_score(payload)
 
                 if score is None:
-                    self.logger.warning("Skipping %s: no verified v2 score; refusing mixed-version ranking", symbol)
+                    self.logger.warning("Skipping %s: no verified current-version score; refusing mixed-version ranking", symbol)
                     continue
 
                 ranked.append(

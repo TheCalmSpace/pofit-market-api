@@ -29,6 +29,7 @@ from app.models.metrics import (
 from app.repositories.stock_data_repository import StockDataRepository
 from app.repositories.stock_repository import StockRepository
 from app.services.valuation_benchmark_service import ValuationBenchmarkService
+from app.services.score_integrity import EQUITY_BASIS, exact_equity_growth
 
 from app.utils.math_utils import (
     average,
@@ -135,7 +136,7 @@ class MetricsService:
         Calculate quality metrics.
         """
 
-        annual = history.annual
+        annual = sorted(history.annual, key=lambda item: item.year, reverse=True)
 
         roe = financials.return_on_equity
 
@@ -203,7 +204,7 @@ class MetricsService:
         Calculate financial strength metrics.
         """
 
-        annual = history.annual
+        annual = sorted(history.annual, key=lambda item: item.year, reverse=True)
 
         latest = annual[0] if annual else None
         oldest = annual[-1] if annual else None
@@ -226,19 +227,13 @@ class MetricsService:
                 latest.total_debt,
             )
 
-        equity_growth_3y = None
-
-        if len(annual) >= 4:
-            equity_growth_3y = calculate_cagr(
-                annual[3].shareholders_equity,
-                annual[0].shareholders_equity,
-                3,
-            )
+        equity_growth_3y = exact_equity_growth(history.model_dump())
 
         return FinancialStrengthMetrics(
             cash_to_debt=cash_to_debt,
             debt_trend=debt_trend,
             equity_growth_3y=equity_growth_3y,
+            equity_growth_basis=EQUITY_BASIS,
             current_ratio=financials.current_ratio,
         )
     @staticmethod

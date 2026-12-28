@@ -2,9 +2,9 @@
 Pydantic models for the POFIT Score API.
 """
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ScoreSummary(BaseModel):
@@ -27,6 +27,9 @@ class ScoreResponse(BaseModel):
     growth_input_status: str = "unverified"
     growth_input_count: Optional[int] = None
     growth_confidence: str = "unverified"
+
+    # Numeric contributions stay fixed-weight; public readers hide missing pillars.
+    pillar_input_coverage: Dict[str, dict] = Field(default_factory=dict)
 
     quality_score: Optional[float] = None
 
