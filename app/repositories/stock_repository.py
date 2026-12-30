@@ -125,14 +125,17 @@ class StockRepository:
 
     def list_all_active(self) -> List[Dict[str, Any]]:
         """Return the full active stock universe for benchmarking."""
-        result = (
-            supabase.table("stocks")
-            .select("symbol,sector,industry")
-            .eq("is_active", True)
-            .execute()
-        )
-
-        return result.data or []
+        rows = []
+        offset = 0
+        while True:
+            page = (supabase.table("stocks")
+                    .select("symbol,sector,industry")
+                    .eq("is_active", True).order("symbol")
+                    .range(offset, offset + 999).execute().data or [])
+            rows.extend(page)
+            if len(page) < 1000:
+                return rows
+            offset += 1000
 
     def list_country(
         self,
