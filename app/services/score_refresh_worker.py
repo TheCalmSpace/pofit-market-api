@@ -8,6 +8,7 @@ from typing import Any, Dict, List
 from app.services.yahoo_run_scope import yahoo_run
 from app.core.supabase import supabase
 from app.repositories.alpha_portfolio_repository import AlphaPortfolioRepository
+from app.repositories.daily_top_picks_repository import DailyTopPicksRepository
 from app.utils.postgrest import batched
 from app.utils.market_timestamp import parse_market_timestamp
 from app.services.market_data_service import MarketDataService
@@ -45,62 +46,83 @@ def _queue_table_exists() -> bool:
         return False
 
 
-def _fair_due_rows(rows, country_by_symbol, alpha_symbols, now, attempted, limit):
-    """Select due jobs from both active markets, without additional API scans.
+def _recent_ranking_symbols(repository, now):
+    """Use only complete, recent published rankings as refresh hints."""
+    symbols = set()
+    for market in ("IN", "US"):
+        try:
+            rows = repository.get_country(market, limit=50)
+            stamps = {parse_market_timestamp(row.get("generated_at")) for row in rows}
+            stamp = next(iter(stamps)) if len(stamps) == 1 else None
+            if (len(rows) == 50 and [row.get("rank") for row in rows] == list(range(1, 51))
+                    and all(row.get("country") == market and row.get("symbol") for row in rows)
+                    and len({row["symbol"] for row in rows}) == 50
+                    and stamp is not None and now - timedelta(days=7) <= stamp <= now):
+                symbols.update(row["symbol"] for row in rows)
+        except Exception:
+            logger.warning("Could not read %s ranking for score priority; normal refresh continues", market)
+    return symbols
 
-    Each market retains its oldest-first ordering. General jobs alternate
-    across IN/US (starting with the least recently attempted market), while
-    Alpha jobs remain interleaved with general work. The claim still checks
-    due status atomically in the database.
+
+def _fair_due_rows(rows, country_by_symbol, alpha_symbols, now, attempted, limit,
+                   ranking_symbols=()):
+    """Interleave Alpha with ranked and general research without changing due times.
+
+    Each non-Alpha lane alternates markets. The least recently attempted lane
+    goes first so a short batch cannot indefinitely starve ordinary stocks or
+    published Top Picks. Persisted attempt times carry fairness across runs.
     """
     def time_value(value):
-        if not value:
-            return datetime.min.replace(tzinfo=timezone.utc)
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+        return parse_market_timestamp(value) or datetime.min.replace(tzinfo=timezone.utc)
 
     alpha = set(alpha_symbols)
-    groups = {"IN": [], "US": [], "OTHER": []}
+    ranked = set(ranking_symbols) - alpha
+    lanes = ("ranked", "general")
+    markets = ("IN", "US", "OTHER")
+    groups = {lane: {market: [] for market in markets} for lane in lanes}
     priority = []
-    recent = {market: datetime.min.replace(tzinfo=timezone.utc) for market in groups}
+    recent = {lane: {market: datetime.min.replace(tzinfo=timezone.utc)
+                     for market in markets} for lane in lanes}
     for row in rows:
         symbol = row["symbol"]
         if symbol not in country_by_symbol:
             continue
         market = country_by_symbol[symbol]
-        market = market if market in groups else "OTHER"
+        market = market if market in markets else "OTHER"
+        lane = "ranked" if symbol in ranked else "general"
         if symbol not in alpha:
-            recent[market] = max(recent[market], time_value(row.get("last_attempt_at")))
+            recent[lane][market] = max(recent[lane][market], time_value(row.get("last_attempt_at")))
         if (symbol in attempted or row.get("status", "pending") not in {"pending", "failed", "completed"}
                 or time_value(row.get("next_retry_at")) > now):
             continue
-        (priority if symbol in alpha else groups[market]).append(row)
+        (priority if symbol in alpha else groups[lane][market]).append(row)
 
     def key(row):
         return (time_value(row.get("last_attempt_at")), row["priority"] if row.get("priority") is not None else 5,
                 time_value(row.get("created_at")), row["symbol"])
 
+    def market_order(lane):
+        group = groups[lane]
+        for items in group.values():
+            items.sort(key=key)
+        order = sorted(("IN", "US"), key=lambda market: (recent[lane][market], market))
+        selected = []
+        for i in range(max(len(group["IN"]), len(group["US"]))):
+            for market in order:
+                if i < len(group[market]):
+                    selected.append(group[market][i])
+            if len(selected) >= limit:
+                break
+        return (selected + group["OTHER"][:limit])[:limit]
+
+    def interleave(sequences):
+        return [rows[i] for i in range(max(map(len, sequences), default=0))
+                for rows in sequences if i < len(rows)][:limit]
+
     priority.sort(key=key)
-    for group in groups.values():
-        group.sort(key=key)
-    markets = sorted(("IN", "US"), key=lambda market: (recent[market], market))
-    general = []
-    for i in range(max(len(groups["IN"]), len(groups["US"]))):
-        for market in markets:
-            if i < len(groups[market]):
-                general.append(groups[market][i])
-        if len(general) >= limit:
-            break
-    general.extend(groups["OTHER"][:limit])
-    ordered = []
-    for i in range(max(len(priority), len(general))):
-        if i < len(priority):
-            ordered.append(priority[i])
-        if i < len(general):
-            ordered.append(general[i])
-        if len(ordered) >= limit:
-            break
-    return ordered[:limit]
+    lane_order = sorted(lanes, key=lambda lane: (max(recent[lane].values()), lanes.index(lane)))
+    general = interleave([market_order(lane) for lane in lane_order])
+    return interleave([priority, general])
 
 
 
@@ -146,6 +168,7 @@ class ScoreRefreshWorker:
         self.worker_id = str(uuid4())
         self._attempts = {}
         self.priority_symbols = []
+        self.ranking_symbols = set()
         self._queue_rows = None
         self._active_countries = {}
         self._attempted_in_run = set()
@@ -178,7 +201,7 @@ class ScoreRefreshWorker:
         return self._get_pending_from_stock_data(limit)
 
     def prepare_queue(self) -> None:
-        """Enroll active symbols once and prioritize current Alpha holdings."""
+        """Enroll active symbols and prioritize Alpha and recent daily rankings."""
         if not self.use_queue:
             raise RuntimeError("Score refresh queue unavailable; refusing untracked refresh")
         self.priority_symbols = list(dict.fromkeys(
@@ -205,6 +228,7 @@ class ScoreRefreshWorker:
         active = paged_rows("stocks", "symbol,country,created_at", active=True)
         missing = sorted(active.keys() - existing.keys())
         now = datetime.now(timezone.utc)
+        self.ranking_symbols = _recent_ranking_symbols(DailyTopPicksRepository(), now)
         for batch in batched(missing, 200):
             supabase.table("score_refresh_queue").upsert(
                 [{"symbol": symbol} for symbol in batch],
@@ -225,14 +249,14 @@ class ScoreRefreshWorker:
         self._attempted_in_run.clear()
         self._spare_quotes_attempted.clear()
         self._spare_quote_cursor = 0
-        logger.info("Score queue: %d active, %d enrolled, %d Alpha priorities",
-                    len(active), len(missing), len(self.priority_symbols))
+        logger.info("Score queue: %d active, %d enrolled, %d Alpha and %d ranking priorities",
+                    len(active), len(missing), len(self.priority_symbols), len(self.ranking_symbols))
 
     def _get_pending_from_queue(self, limit: int) -> List[str]:
         if self._queue_rows is not None:
             selected = _fair_due_rows(self._queue_rows.values(), self._active_countries,
                                       self.priority_symbols, datetime.now(timezone.utc),
-                                      self._attempted_in_run, limit)
+                                      self._attempted_in_run, limit, self.ranking_symbols)
             self._attempts = {row["symbol"]: row.get("attempts") or 0 for row in selected}
             return list(self._attempts)
         cutoff = datetime.now(timezone.utc).isoformat()

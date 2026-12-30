@@ -105,7 +105,8 @@ def test_queue_enrolls_only_missing_active_symbols_and_sets_alpha_priority():
         worker = ScoreRefreshWorker()
     with patch("app.services.score_refresh_worker.supabase") as db, patch(
         "app.services.score_refresh_worker.AlphaPortfolioRepository"
-    ) as alpha:
+    ) as alpha, patch("app.services.score_refresh_worker.DailyTopPicksRepository") as rankings:
+        rankings.return_value.get_country.return_value = []
         alpha.return_value.get_all.side_effect = [[{"symbol": "ALPHA"}], [{"symbol": "US"}]]
         queue = MagicMock()
         stocks = MagicMock()
@@ -295,3 +296,63 @@ def test_non_finite_growth_inputs_do_not_enter_legacy_or_current_average():
     assert calculate_cagr(100, float("inf"), 3) is None
     assert calculate_cagr(float("nan"), 110, 3) is None
     assert calculate_cagr(100, 133.1, 3) == 10
+
+
+def test_recent_rankings_require_complete_unique_fresh_published_rows():
+    from datetime import datetime, timezone
+    from app.services.score_refresh_worker import _recent_ranking_symbols
+
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    rows = [{"country": "IN", "symbol": f"IN{i}", "rank": i,
+             "generated_at": now.isoformat()} for i in range(1, 51)]
+    repo = MagicMock()
+    repo.get_country.side_effect = [rows, RuntimeError("unavailable")]
+    assert _recent_ranking_symbols(repo, now) == {r["symbol"] for r in rows}
+    repo.get_country.side_effect = [rows[:-1], []]
+    assert _recent_ranking_symbols(repo, now) == set()
+    repo.get_country.side_effect = [[{**r, "generated_at": "2026-12-01T00:00:00Z"} for r in rows], []]
+    assert _recent_ranking_symbols(repo, now) == set()
+    repo.get_country.side_effect = [[{**r, "symbol": "DUP"} for r in rows], []]
+    assert _recent_ranking_symbols(repo, now) == set()
+
+
+def test_ranked_and_general_lanes_rotate_without_displacing_alpha():
+    from datetime import datetime, timezone
+    from app.services.score_refresh_worker import _fair_due_rows
+
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    symbols = ["A", "RIN", "RUS", "GIN", "GUS", "LATER", "INACTIVE"]
+    rows = [{"symbol": s, "priority": 5, "status": "pending"} for s in symbols]
+    countries = {"A": "IN", "RIN": "IN", "RUS": "US", "GIN": "IN", "GUS": "US",
+                 "LATER": "US"}
+    rows[5]["next_retry_at"] = (now + timedelta(days=1)).isoformat()
+    rank = {"A", "RIN", "RUS", "LATER", "INACTIVE"}
+    def selected(limit=10, attempted=()):
+        return [r["symbol"] for r in _fair_due_rows(
+            rows, countries, ["A"], now, set(attempted), limit, rank)]
+    assert selected() == ["A", "RIN", "GIN", "RUS", "GUS"]
+    assert selected(2) == ["A", "RIN"]
+    rows[1]["last_attempt_at"] = now.isoformat()
+    assert selected(2, ["RIN"]) == ["A", "GIN"]
+    # With both lanes recently attempted, choosing the least recent lane
+    # also works on the next invocation (no in-memory attempted set).
+    rows[3]["last_attempt_at"] = (now + timedelta(seconds=1)).isoformat()
+    assert selected(2) == ["A", "RUS"]
+    assert "LATER" not in selected() and "INACTIVE" not in selected()
+
+
+def test_queue_uses_ranking_priorities_and_preserves_attempt_counts():
+    from datetime import datetime, timezone
+    with patch("app.services.score_refresh_worker._queue_table_exists", return_value=True), patch(
+        "app.services.score_refresh_worker.MarketDataService"
+    ):
+        worker = ScoreRefreshWorker()
+    worker.priority_symbols = ["A"]
+    worker.ranking_symbols = {"R"}
+    worker._active_countries = {"A": "IN", "R": "US", "G": "IN"}
+    worker._queue_rows = {
+        key: {"symbol": key, "priority": 5, "status": "pending", "attempts": i}
+        for i, key in enumerate(["A", "R", "G"])
+    }
+    assert worker.get_pending_symbols(3) == ["A", "R", "G"]
+    assert worker._attempts == {"A": 0, "R": 1, "G": 2}
