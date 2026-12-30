@@ -349,3 +349,35 @@ def test_us_inception_benchmark_independent_of_missing_portfolio_and_gap():
         del prices["^IXIC"][days[-1]]
         reporting.record_verified_audit("US", reconstruct("US", end, events, prices))
         assert alpha.performance("US")["benchmark_return"] is None
+
+
+def test_independent_us_benchmark_retains_dated_verified_prefix_and_survives_membership_failure():
+    from app.services.alpha_verified_reconstruction import independent_us_benchmark
+    from app.routers import alpha
+    days = ["2026-09-14", "2026-09-15", "2026-09-16", "2026-09-17"]
+    audit = independent_us_benchmark(days, {days[0]: 100, days[1]: 95, days[3]: 105})
+    assert audit["end"] == days[1] and audit["awaiting_through"] == days[3]
+    assert independent_us_benchmark(days, {days[1]: 95, days[2]: 105}) is None
+    with patch.object(reporting, "_reports", {}), patch.object(alpha, "coordinated_automation", return_value=True):
+        reporting.record_verified_audit("US", {"market": "US", "status": "blocked",
+            "reason": "membership_mismatch", "benchmark_audit": audit})
+        result = alpha.performance("US")
+        assert result["benchmark_only"] and isclose(result["benchmark_return"], -5)
+        assert result["date"] == days[1] and days[3] in result["coverage_warning"]
+        assert result["portfolio_return"] is None and result["alpha"] is None
+
+
+def test_cached_us_index_is_read_even_when_portfolio_membership_mismatches():
+    from types import SimpleNamespace
+    from app.services.alpha_verified_reconstruction import audit_cached_market
+    days = ["2026-09-14", "2026-09-15"]
+    with patch("app.core.supabase.supabase") as db, \
+            patch("app.repositories.alpha_history_repository.AlphaHistoryRepository") as history, \
+            patch("app.repositories.alpha_portfolio_repository.AlphaPortfolioRepository") as portfolio:
+        db.table.return_value.select.return_value.eq.return_value.eq.return_value.gte.return_value.lte.return_value.order.return_value.range.return_value.execute.return_value = SimpleNamespace(
+            data=[{"trade_date": days[0], "close": 100}, {"trade_date": days[1], "close": 99}])
+        history.return_value.get_events_before.return_value = []
+        portfolio.return_value.get_all.return_value = [{"symbol": "A"}]
+        result = audit_cached_market("US", datetime(2026, 9, 16, 1, tzinfo=timezone.utc))
+    assert result["reason"] == "membership_mismatch"
+    assert isclose(result["benchmark_audit"]["benchmark_nav"], 99)
