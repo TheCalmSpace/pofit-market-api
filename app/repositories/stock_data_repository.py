@@ -125,6 +125,19 @@ class StockDataRepository:
 
         return result.data or []
 
+    def list_all_valuation_pe(self) -> List[Dict[str, Any]]:
+        """Paginate scalar PE inputs only, not every cached metrics object."""
+        rows = []
+        offset = 0
+        while True:
+            page = (supabase.table("stock_data")
+                    .select("symbol,pe:metrics_json->valuation->pe")
+                    .order("symbol").range(offset, offset + 999).execute().data or [])
+            rows.extend(page)
+            if len(page) < 1000:
+                return rows
+            offset += 1000
+
     def exists(self, symbol: str) -> bool:
         result = (
             supabase.table("stock_data")
