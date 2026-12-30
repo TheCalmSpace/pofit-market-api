@@ -178,6 +178,9 @@ def reconstruct(market, end, events, prices, *, final_holdings=None,
             "daily_complete": not missing, "omitted_special_sessions": missing,
             "initial_holdings": sorted(original), "final_holdings": sorted(active),
             "price_basis": "unadjusted_close_price_return",
+            # The index does not depend on any constituent having a valid close.
+            "benchmark_nav": 100.0 * positive_close(prices, benchmark, available[-1])
+            / positive_close(prices, benchmark, available[0]),
             "original": basket_result("original"), "rebalanced": basket_result("rebalanced")}
 
 
@@ -283,6 +286,28 @@ def latest_verified_prefix(market, end, events, prices, result, *, forward=False
     return prefix
 
 
+def independent_us_benchmark(sessions, closes):
+    """Contiguous verified index history; never depends on portfolio membership."""
+    benchmark = BENCHMARKS["US"]
+    available = []
+    for day in sessions:
+        if positive_close({benchmark: closes}, benchmark, day) is None:
+            break
+        available.append(day)
+    if len(available) < 2:
+        return None
+    report = {
+        "market": "US", "status": "audit_only", "benchmark": benchmark,
+        "start": available[0], "end": available[-1], "sessions": len(available),
+        "daily_complete": True, "omitted_special_sessions": [],
+        "price_basis": "unadjusted_close_price_return",
+        "benchmark_nav": 100.0 * float(closes[available[-1]]) / float(closes[available[0]]),
+    }
+    if available[-1] != sessions[-1]:
+        report["awaiting_through"] = sessions[-1]
+    return report
+
+
 def audit_cached_market(market, now=None):
     """Read the existing verified cache only; no provider calls or NAV writes."""
     from datetime import timezone
@@ -302,6 +327,31 @@ def audit_cached_market(market, now=None):
         as_of = session_close(market, sessions[-1]).isoformat()
     except ValueError as exc:
         return {"market": market, "status": "blocked", "reason": str(exc)}
+    # The US index is independently readable even if the membership audit fails.
+    benchmark_audit = None
+    benchmark_prices = {}
+    if market == "US":
+        offset = 0
+        while True:
+            rows = (supabase.table("historical_prices").select("trade_date,close")
+                    .eq("symbol", BENCHMARKS["US"]).eq("source", "yahoo_alpha_daily")
+                    .gte("trade_date", INCEPTION.isoformat()).lte("trade_date", cutoff.isoformat())
+                    .order("trade_date").range(offset, offset + 999).execute().data or [])
+            for row in rows:
+                day = str(row["trade_date"])
+                if day in benchmark_prices:
+                    return {"market": market, "status": "blocked", "reason": "duplicate_daily_close"}
+                benchmark_prices[day] = row["close"]
+            if len(rows) < 1000:
+                break
+            offset += 1000
+        benchmark_audit = independent_us_benchmark(sessions, benchmark_prices)
+    def blocked(reason):
+        result = {"market": market, "status": "blocked", "reason": reason}
+        if market == "US":
+            result["benchmark_audit"] = benchmark_audit
+        return result
+
     # Compare current membership with the full official history, but evaluate
     # the portfolio as of the last completed close, not today's pending picks.
     all_events = AlphaHistoryRepository().get_events_before(
@@ -309,13 +359,16 @@ def audit_cached_market(market, now=None):
     )
     current = AlphaPortfolioRepository().get_all(market)
     if not membership_audit(current, all_events)["consistent"]:
-        return {"market": market, "status": "blocked", "reason": "membership_mismatch"}
+        return blocked("membership_mismatch")
     close = datetime.fromisoformat(as_of)
     events = [e for e in all_events
               if datetime.fromisoformat(str(e["performed_at"]).replace("Z", "+00:00")) <= close]
     holdings = replay_symbols(events)
     symbols = sorted({row["symbol"].upper() for row in events} | {BENCHMARKS[market]})
     prices = {s: {} for s in symbols}
+    if market == "US":
+        prices[BENCHMARKS["US"]] = benchmark_prices
+        symbols = [symbol for symbol in symbols if symbol != BENCHMARKS["US"]]
     for start in range(0, len(symbols), 20):
         offset = 0
         while True:
@@ -328,7 +381,7 @@ def audit_cached_market(market, now=None):
             for row in rows:
                 day, symbol = str(row["trade_date"]), row["symbol"]
                 if day in prices[symbol]:
-                    return {"market": market, "status": "blocked", "reason": "duplicate_daily_close"}
+                    return blocked("duplicate_daily_close")
                 prices[symbol][day] = row["close"]
             if len(rows) < 1000:
                 break
@@ -339,6 +392,7 @@ def audit_cached_market(market, now=None):
         if prefix:
             result["latest_verified"] = prefix
     if market == "US":
+        result["benchmark_audit"] = benchmark_audit
         result["forward"] = reconstruct_us_forward(cutoff, events, prices, final_holdings=holdings)
         prefix = latest_verified_prefix(market, cutoff, events, prices, result["forward"], forward=True)
         if prefix:

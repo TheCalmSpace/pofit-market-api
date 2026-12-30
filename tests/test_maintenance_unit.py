@@ -195,18 +195,18 @@ def test_valuation_peer_snapshot_reuses_reads_only_within_worker_run():
     stocks.list_all_active.return_value = [
         {"symbol": s, "sector": "Sector", "industry": "Industry"} for s in symbols
     ]
-    data.list_all_metrics.return_value = [
-        {"symbol": s, "metrics_json": {"valuation": {"pe": 10}}} for s in symbols
+    data.list_all_valuation_pe.return_value = [
+        {"symbol": s, "pe": 10} for s in symbols
     ]
     with valuation_peer_snapshot():
         assert ValuationBenchmarkService(stocks, data).build_relative_pe("A", 20) == 2
         assert ValuationBenchmarkService(stocks, data).build_relative_pe("B", 30) == 3
         stocks.list_all_active.assert_called_once()
-        data.list_all_metrics.assert_called_once()
+        data.list_all_valuation_pe.assert_called_once()
     with valuation_peer_snapshot():
         assert ValuationBenchmarkService(stocks, data).build_relative_pe("A", 20) == 2
         assert stocks.list_all_active.call_count == 2
-        assert data.list_all_metrics.call_count == 2
+        assert data.list_all_valuation_pe.call_count == 2
 
 
 def test_operation_limit_propagates_through_provider_retry():

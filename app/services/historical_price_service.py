@@ -75,6 +75,23 @@ class HistoricalPriceService:
                 and previous <= dates[-1] <= today
                 and len(dates) >= max(1, (today - start).days // 2))
 
+    def get_verified_session_closes(self, symbol: str, session: str) -> Dict[str, float]:
+        """Exact completed-session Alpha close plus its prior verified bar, if present."""
+        try:
+            rows = (supabase.table("historical_prices").select("trade_date,close")
+                    .eq("symbol", symbol.upper()).eq("source", "yahoo_alpha_daily")
+                    .lte("trade_date", session).order("trade_date", desc=True)
+                    .limit(2).execute().data or [])
+            closes = {}
+            for row in rows:
+                close = float(row["close"])
+                if 0 < close < float("inf"):
+                    closes[str(row["trade_date"])] = close
+            return closes if session in closes else {}
+        except Exception as exc:
+            logger.warning("Failed to read verified entry closes for %s: %s", symbol, exc)
+            return {}
+
     def has_verified_daily_bars(self, symbol: str, sessions: List[str]) -> bool:
         """Only bars persisted by the completed-session Alpha pipeline qualify."""
         if not sessions:

@@ -18,6 +18,8 @@ class AlphaPerformanceReportResponse(BaseModel):
 	period: str
 	status: str
 	benchmark: Optional[str] = None
+	benchmark_status: Optional[str] = None
+	benchmark_only: Optional[bool] = None
 	portfolio_return: Optional[float] = None
 	benchmark_return: Optional[float] = None
 	excess_return: Optional[float] = None
@@ -73,6 +75,8 @@ class AlphaPerformanceSummaryResponse(BaseModel):
 	date: Optional[str] = None
 	holdings_count: int = 0
 	benchmark: Optional[str] = None
+	benchmark_status: Optional[str] = None
+	benchmark_only: Optional[bool] = None
 	reason: Optional[str] = None
 
 

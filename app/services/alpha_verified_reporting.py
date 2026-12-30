@@ -195,6 +195,41 @@ def build_reconstructed_report(result):
     }
 
 
+def build_us_inception_benchmark_report(result):
+    """Publish the verified index independently of the unavailable portfolio."""
+    result = result.get("benchmark_audit", result)
+    if not isinstance(result, dict):
+        return None
+    if (result.get("market") != "US" or result.get("status") != "audit_only"
+            or result.get("benchmark") != BENCHMARKS["US"]
+            or result.get("price_basis") != "unadjusted_close_price_return"
+            or result.get("daily_complete") is not True
+            or result.get("omitted_special_sessions") or result.get("sessions", 0) < 2
+            or not result.get("start") or not result.get("end")
+            or result["end"] <= result["start"]):
+        return None
+    nav = result.get("benchmark_nav")
+    if not isinstance(nav, (int, float)) or not isfinite(nav) or nav <= 0:
+        return None
+    warning = (f"Index coverage is verified through {result['end']}; "
+               f"awaiting complete closes through {result['awaiting_through']}."
+               if result.get("awaiting_through") else None)
+    return {
+        "market": "US", "period": "since-inception", "status": "not_available",
+        "benchmark": BENCHMARKS["US"], "benchmark_status": "available",
+        "coverage_warning": warning,
+        "benchmark_only": True, "benchmark_nav": nav,
+        "benchmark_return": nav / 100 - 1,
+        "portfolio_return": None, "portfolio_nav": None, "alpha": None,
+        "excess_return": None, "holdings_count": 0, "verified_cumulative": False,
+        "as_of": session_close("US", result["end"]).isoformat(),
+        "date_start": result["start"], "date_end": result["end"],
+        "price_basis": result["price_basis"],
+        "reason": "Original US portfolio is incomplete: CPRX ceased trading before inception. "
+                  "The NASDAQ Composite return is independently verified; no historical Alpha is claimed.",
+    }
+
+
 def record_verified_audit(market, result):
     # Build replacements completely before swapping the public cache. Only
     # independently validated NAVs (or an explicitly dated verified prefix) publish.
@@ -202,6 +237,9 @@ def record_verified_audit(market, result):
         forward = result.get("forward", {}) if result.get("market") == "US" else {}
         verified = forward.get("latest_verified", forward)
         reports = {FORWARD_PERIOD: build_us_forward_report(verified) or _pending_forward(forward)}
+        benchmark_only = build_us_inception_benchmark_report(result)
+        if benchmark_only:
+            reports["since-inception"] = benchmark_only
         for period in ROLLING_MONTHS:
             report = build_us_forward_report(verified, period)
             if report:

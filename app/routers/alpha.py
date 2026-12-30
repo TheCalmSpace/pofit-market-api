@@ -116,6 +116,8 @@ def _build_performance_summary(market: str, period: str = "since-inception") -> 
 		"holdings_count": report.get("holdings_count", 0) if coordinated else snapshot.get("holdings_count") or 0,
 		"benchmark": report.get("benchmark"),
 		"reason": report.get("reason"),
+		**({"benchmark_only": True, "benchmark_status": report["benchmark_status"]}
+		   if report.get("benchmark_only") else {}),
 		**({
 			"verified_cumulative": report.get("verified_cumulative", False),
 			"date_start": report.get("date_start"),
