@@ -178,6 +178,9 @@ def reconstruct(market, end, events, prices, *, final_holdings=None,
             "daily_complete": not missing, "omitted_special_sessions": missing,
             "initial_holdings": sorted(original), "final_holdings": sorted(active),
             "price_basis": "unadjusted_close_price_return",
+            # The index does not depend on any constituent having a valid close.
+            "benchmark_nav": 100.0 * positive_close(prices, benchmark, available[-1])
+            / positive_close(prices, benchmark, available[0]),
             "original": basket_result("original"), "rebalanced": basket_result("rebalanced")}
 
 
