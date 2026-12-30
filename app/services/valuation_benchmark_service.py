@@ -75,12 +75,12 @@ class ValuationBenchmarkService:
     def _load_universe(self) -> Dict[str, Dict[str, Any]]:
         """Load the stock universe and cached valuation PE values in one batch."""
         stocks = self.stock_repo.list_all_active()
-        metrics_rows = self.stock_data_repo.list_all_metrics()
+        pe_rows = self.stock_data_repo.list_all_valuation_pe()
 
-        metrics_by_symbol = {
-            row["symbol"].upper(): row.get("metrics_json")
-            for row in metrics_rows
-            if row.get("metrics_json")
+        pe_by_symbol = {
+            row["symbol"].upper(): row.get("pe")
+            for row in pe_rows
+            if row.get("symbol")
         }
 
         universe: Dict[str, Dict[str, Any]] = {}
@@ -90,12 +90,7 @@ class ValuationBenchmarkService:
             if not symbol:
                 continue
 
-            metrics = metrics_by_symbol.get(symbol)
-            if not metrics:
-                continue
-
-            valuation = metrics.get("valuation") or {}
-            pe = valuation.get("pe")
+            pe = pe_by_symbol.get(symbol)
 
             if not self._is_valid_pe(pe):
                 continue
@@ -167,6 +162,7 @@ class ValuationBenchmarkService:
     def _is_valid_pe(value: Optional[float]) -> bool:
         return (
             isinstance(value, (int, float))
+            and not isinstance(value, bool)
             and value > 0
             and math.isfinite(value)
         )
