@@ -29,7 +29,7 @@ def test_coordinated_scheduler_does_not_register_duplicate_ingestion():
         scheduler.start_scheduler()
         assert [call.args for call in warm.call_args_list] == [("IN",), ("US",)]
     ids = {call.kwargs["id"] for call in fake.add_job.call_args_list}
-    assert ids == {"score_refresh", "alpha_prices_in", "alpha_prices_us", "india_top_picks", "usa_top_picks", "top_picks_retry_in", "top_picks_retry_us"}
+    assert ids == {"score_refresh", "alpha_prices_in", "alpha_prices_us", "india_top_picks", "usa_top_picks", "top_picks_retry_in", "top_picks_retry_us", "alpha_entry_refs_in", "alpha_entry_refs_us"}
     jobs = {call.kwargs["id"]: call.kwargs for call in fake.add_job.call_args_list}
     assert jobs["score_refresh"]["next_run_time"] < jobs["alpha_prices_in"]["next_run_time"]
     assert jobs["alpha_prices_in"]["next_run_time"] < jobs["alpha_prices_us"]["next_run_time"]
