@@ -323,3 +323,29 @@ def test_missing_candidate_reference_preserves_membership(market, now):
     service.market.ensure_alpha_entry_reference.assert_called_once_with("NEW", market, "2026-12-24", now)
     service.alpha_repo.reconcile_verified.assert_not_called()
     service.alpha_repo.delete.assert_not_called()
+
+
+def test_us_inception_benchmark_independent_of_missing_portfolio_and_gap():
+    from app.routers import alpha
+    end = date(2026, 9, 15)
+    days = expected_sessions("US", end)
+    prices = {"^IXIC": {days[0]: 100, days[-1]: 95}}
+    events = [{"id": 1, "symbol": "CPRX", "action": "ADD",
+               "performed_at": "2026-09-13T00:00:00+00:00"}]
+    official = reconstruct("US", end, events, prices)
+    assert official["original"]["status"] == official["rebalanced"]["status"] == "incomplete"
+    with patch.object(reporting, "_reports", {}), patch.object(alpha, "coordinated_automation", return_value=True):
+        reporting.record_verified_audit("US", official)
+        result = alpha.performance("US")
+        assert result["status"] == "not_available" and result["benchmark_only"]
+        assert result["benchmark_status"] == "available"
+        assert isclose(result["benchmark_return"], -5)
+        assert result["portfolio_return"] is None and result["alpha"] is None
+        assert result["excess_return"] is None and not result["verified_cumulative"]
+        assert result["date_start"] == days[0] and result["date"] == days[-1]
+        raw = alpha.alpha_performance_report("US", "since-inception")
+        assert isclose(raw["benchmark_return"], -.05)
+        assert raw["portfolio_return"] is None and raw["alpha"] is None
+        del prices["^IXIC"][days[-1]]
+        reporting.record_verified_audit("US", reconstruct("US", end, events, prices))
+        assert alpha.performance("US")["benchmark_return"] is None
