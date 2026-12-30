@@ -185,7 +185,7 @@ class MarketDataService:
         quote time. A daily bar is explicitly identified as a session close.
         The existing atomic membership RPC still validates every entry.
         """
-        from app.services.alpha_verified_reconstruction import session_close, ZONES
+        from app.services.alpha_verified_reconstruction import expected_sessions, session_close, ZONES
 
         cutoff = session_close(market, session)
         if now < cutoff:
@@ -195,8 +195,8 @@ class MarketDataService:
             try:
                 stamp = parse_market_timestamp(quote.get("market_timestamp"))
                 price = float(quote.get("current_price"))
-                return (stamp is not None and stamp <= now + timedelta(minutes=5)
-                        and stamp.astimezone(ZONES[market]).date().isoformat() >= session
+                return (stamp is not None and cutoff <= stamp <= now + timedelta(minutes=5)
+                        and stamp.astimezone(ZONES[market]).date().isoformat() == session
                         and math.isfinite(price) and price > 0)
             except (TypeError, ValueError, OverflowError):
                 return False
@@ -209,16 +209,19 @@ class MarketDataService:
         if not stock:
             return False
         resolved = self._yahoo_symbol_for(symbol.upper(), (stock.get("exchange") or "").upper())
-        result = self.yahoo.get_historical_prices(resolved, period="5d", interval="1d")
-        closes = {}
-        for bar in result.prices or []:
-            try:
-                day = str(bar.date)
-                price = float(bar.close)
-                if day <= session and math.isfinite(price) and price > 0:
-                    closes[day] = price
-            except (TypeError, ValueError, OverflowError):
-                continue
+        from app.services.historical_price_service import HistoricalPriceService
+        closes = HistoricalPriceService().get_verified_session_closes(symbol, session)
+        if session not in closes:
+            result = self.yahoo.get_historical_prices(resolved, period="5d", interval="1d")
+            closes = {}
+            for bar in result.prices or []:
+                try:
+                    day = str(bar.date)
+                    price = float(bar.close)
+                    if day <= session and math.isfinite(price) and price > 0:
+                        closes[day] = price
+                except (TypeError, ValueError, OverflowError):
+                    continue
         if session not in closes:
             return False
 
@@ -232,9 +235,10 @@ class MarketDataService:
         quote = dict(existing)
         quote.setdefault("symbol", resolved)
         quote.setdefault("company_name", stock.get("company_name") or symbol)
-        older = sorted(day for day in closes if day < session)
+        sessions = expected_sessions(market, datetime.fromisoformat(session).date())
+        previous_session = sessions[-2] if len(sessions) >= 2 else None
         quote.update(current_price=closes[session],
-                     previous_close=closes[older[-1]] if older else None,
+                     previous_close=closes.get(previous_session),
                      market_timestamp=cutoff.isoformat())
         self.stock_data_repo.save(symbol, {"quote_json": quote})
         return True
