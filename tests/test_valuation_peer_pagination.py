@@ -27,7 +27,7 @@ def test_pe_cache_only_reads_scalar_and_all_pages():
             SimpleNamespace(data=[{"symbol": "Z", "pe": 25}]),
         ]
         rows = StockDataRepository().list_all_valuation_pe()
-        table.select.assert_called_once_with("symbol,pe:metrics_json->valuation->pe")
+        assert [c.args for c in table.select.call_args_list] == [("symbol,pe:metrics_json->valuation->pe",)] * 2
         assert [c.args for c in query.range.call_args_list] == [(0, 999), (1000, 1999)]
     assert len(rows) == 1001 and rows[-1]["pe"] == 25
 
