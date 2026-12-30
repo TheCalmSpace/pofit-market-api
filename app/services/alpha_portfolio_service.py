@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Dict, List
 
@@ -79,8 +79,60 @@ class AlphaPortfolioService:
         )
         return membership_audit(holdings, events)
 
+    @staticmethod
+    def _preopen_reference_session(market: str, now: datetime):
+        """Only prepare or rebalance before a regular session, never mid-session."""
+        zone = ZoneInfo(MARKET_CLOSE[market][0])
+        local = now.astimezone(zone)
+        today = local.date()
+        opening = time(9, 15) if market == "IN" else time(9, 30)
+        calendar = expected_sessions(market, today + timedelta(days=1))
+        if today.isoformat() in calendar and (today.isoformat() in SPECIAL[market]
+                or opening <= local.time() < MARKET_CLOSE[market][1]):
+            return None
+        upcoming = [day for day in calendar
+                    if day >= today.isoformat() and day not in SPECIAL[market]
+                    and now < datetime.combine(datetime.fromisoformat(day).date(), opening, tzinfo=zone)
+                    and session_close(market, day) <= now + timedelta(hours=24)]
+        if not upcoming:
+            return None
+        sessions = expected_sessions(market, completed_date_cutoff(market, now))
+        return sessions[-1] if sessions else None
+
+    def prepare_entry_references(self, market: str, picks, now=None):
+        """Warm only likely entrants from the last complete ranking, no membership writes."""
+        from app.services.yahoo_run_scope import priority_market_data
+        from app.services.egress_errors import EgressLimitError
+
+        now = now or datetime.now(timezone.utc)
+        reference = self._preopen_reference_session(market, now)
+        report = {"market": market, "reference": reference, "ready": [],
+                  "missing": [], "budget_paused": False}
+        if reference is None:
+            return {**report, "status": "outside_premarket"}
+        current = [r["symbol"].upper() for r in self.alpha_repo.get_all(market)]
+        picked = [r["symbol"].upper() for r in picks[:self.ALPHA_SIZE]]
+        if (len(current) != self.ALPHA_SIZE or len(set(current)) != self.ALPHA_SIZE
+                or len(picked) != self.ALPHA_SIZE or len(set(picked)) != self.ALPHA_SIZE):
+            return {**report, "status": "invalid_membership_or_ranking"}
+        candidates = [symbol for symbol in picked if symbol not in current]
+        with priority_market_data():
+            for offset, symbol in enumerate(candidates):
+                try:
+                    ready = self.market.ensure_alpha_entry_reference(symbol, market, reference, now)
+                except EgressLimitError:
+                    report["budget_paused"] = True
+                    report["missing"].extend(candidates[offset:])
+                    break
+                except Exception:
+                    self.logger.exception("Alpha %s premarket reference failed for %s", market, symbol)
+                    ready = False
+                report["ready" if ready else "missing"].append(symbol)
+        return {**report, "status": "prepared" if not report["missing"] else "incomplete"}
+
     def reconcile_verified_market(self, market: str, picks, now=None) -> int:
         """Coordinated mode: never partially mutate a portfolio or use stale picks."""
+        live_clock = now is None
         now = now or datetime.now(timezone.utc)
         current = self.alpha_repo.get_all(market)
         current_symbols = [row["symbol"].upper() for row in current]
@@ -88,16 +140,10 @@ class AlphaPortfolioService:
         if (len(current_symbols) != self.ALPHA_SIZE or len(set(current_symbols)) != self.ALPHA_SIZE
                 or len(picked) != self.ALPHA_SIZE or len(set(picked)) != self.ALPHA_SIZE):
             raise ValueError("Exactly 15 unique Alpha holdings and picks required")
-        today = now.astimezone(ZoneInfo(MARKET_CLOSE[market][0])).date()
-        upcoming = [day for day in expected_sessions(market, today + timedelta(days=1))
-                    if day >= today.isoformat() and day not in SPECIAL[market]
-                    and now < session_close(market, day) <= now + timedelta(hours=24)]
-        if not upcoming:
-            self.logger.info("No upcoming regular Alpha close within 24 hours for %s; holdings unchanged", market)
+        reference = self._preopen_reference_session(market, now)
+        if reference is None:
+            self.logger.info("No upcoming regular Alpha opening within maintenance window for %s; holdings unchanged", market)
             return len(current_symbols)
-        sessions = expected_sessions(market, completed_date_cutoff(market, now))
-        if not sessions:
-            raise ValueError("No completed Alpha session")
         # A quote-only refresh may lack a trustworthy provider timestamp.
         # Obtain genuine completed-session references for proposed entrants
         # before attempting the existing atomic portfolio mutation.
@@ -109,7 +155,7 @@ class AlphaPortfolioService:
                 if symbol in current_symbols:
                     continue
                 try:
-                    if not self.market.ensure_alpha_entry_reference(symbol, market, sessions[-1], now):
+                    if not self.market.ensure_alpha_entry_reference(symbol, market, reference, now):
                         missing.append(symbol)
                 except EgressLimitError:
                     raise
@@ -119,7 +165,10 @@ class AlphaPortfolioService:
         # Confirmed permanent exits get a vacancy-only repair before a normal
         # rebalance. An unavailable reference/ranking defers the whole change;
         # never silently discard a holding or immediately churn the replacement.
-        recovery = self.alpha_repo.recover_inactive(market, sessions[-1])
+        if live_clock and self._preopen_reference_session(market, datetime.now(timezone.utc)) != reference:
+            self.logger.warning("Alpha %s preparation crossed the reference window; holdings unchanged", market)
+            return len(current_symbols)
+        recovery = self.alpha_repo.recover_inactive(market, reference)
         if recovery["status"] != "healthy":
             self.logger.info("Alpha vacancy recovery %s: %s", market, recovery)
             return len(current_symbols)
@@ -127,7 +176,7 @@ class AlphaPortfolioService:
             raise RuntimeError(f"Alpha {market} awaiting completed reference prices: {', '.join(missing)}")
         # The RPC checks the latest ranking and official history again under
         # lock, then validates a provider-dated price for every new member.
-        return self.alpha_repo.reconcile_verified(market, current_symbols, picked, sessions[-1])
+        return self.alpha_repo.reconcile_verified(market, current_symbols, picked, reference)
 
     def reconcile_all(self) -> Dict[str, int]:
         """Reconcile both supported markets and return resulting sizes.

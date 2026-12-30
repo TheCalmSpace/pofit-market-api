@@ -158,6 +158,33 @@ def generate_usa():
 		logger.exception("Performance snapshot failed for US")
 
 
+def prepare_alpha_entry_references(market: str):
+	"""Preflight the prior top 15; never generate a ranking or change holdings."""
+	if not coordinated_automation():
+		return
+	try:
+		now = datetime.now(timezone.utc)
+		rows = DailyTopPicksService().get_country(market, limit=50)
+		stamps = {row.get("generated_at") for row in rows}
+		stamp = None
+		if len(stamps) == 1 and None not in stamps:
+			stamp = datetime.fromisoformat(str(next(iter(stamps))).replace("Z", "+00:00"))
+		if not (len(rows) == 50 and len({row.get("symbol") for row in rows}) == 50
+				and [row.get("rank") for row in rows] == list(range(1, 51))
+				and stamp is not None and stamp.tzinfo is not None
+				and now - timedelta(days=7) <= stamp <= now):
+			logger.warning("Alpha %s premarket reference preparation skipped; no complete recent ranking", market)
+			return
+		alpha = AlphaPortfolioService()
+		if not alpha.audit_membership(market)["consistent"]:
+			logger.error("Alpha %s premarket preparation blocked by membership audit", market)
+			return
+		logger.info("Alpha %s premarket entry references: %s", market,
+			alpha.prepare_entry_references(market, rows, now))
+	except Exception:
+		logger.exception("Alpha %s premarket entry reference preparation failed", market)
+
+
 def retry_daily_rankings(market: str):
 	"""Retry a missed/blocked morning cycle before the local market opens.
 
@@ -332,6 +359,10 @@ def start_scheduler():
 				replace_existing=True, coalesce=True, max_instances=1,
 				next_run_time=datetime.now(ZoneInfo("Asia/Kolkata")) + timedelta(minutes=startup_delay),
 				misfire_grace_time=1800)
+		for market, hour, minute in (("IN", 7, 5), ("US", 9, 5)):
+			scheduler.add_job(prepare_alpha_entry_references, trigger="cron", hour=hour, minute=minute,
+				args=[market], id=f"alpha_entry_refs_{market.lower()}", replace_existing=True,
+				coalesce=True, max_instances=1, misfire_grace_time=180)
 		for market, hour, minute in (("IN", 8, 45), ("US", 12, 30)):
 			scheduler.add_job(retry_daily_rankings, trigger="cron", hour=hour, minute=minute,
 				args=[market], id=f"top_picks_retry_{market.lower()}", replace_existing=True,
