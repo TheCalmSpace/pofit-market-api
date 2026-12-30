@@ -197,6 +197,9 @@ def build_reconstructed_report(result):
 
 def build_us_inception_benchmark_report(result):
     """Publish the verified index independently of the unavailable portfolio."""
+    result = result.get("benchmark_audit", result)
+    if not isinstance(result, dict):
+        return None
     if (result.get("market") != "US" or result.get("status") != "audit_only"
             or result.get("benchmark") != BENCHMARKS["US"]
             or result.get("price_basis") != "unadjusted_close_price_return"
@@ -208,9 +211,13 @@ def build_us_inception_benchmark_report(result):
     nav = result.get("benchmark_nav")
     if not isinstance(nav, (int, float)) or not isfinite(nav) or nav <= 0:
         return None
+    warning = (f"Index coverage is verified through {result['end']}; "
+               f"awaiting complete closes through {result['awaiting_through']}."
+               if result.get("awaiting_through") else None)
     return {
         "market": "US", "period": "since-inception", "status": "not_available",
         "benchmark": BENCHMARKS["US"], "benchmark_status": "available",
+        "coverage_warning": warning,
         "benchmark_only": True, "benchmark_nav": nav,
         "benchmark_return": nav / 100 - 1,
         "portfolio_return": None, "portfolio_nav": None, "alpha": None,
