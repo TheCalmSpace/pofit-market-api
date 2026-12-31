@@ -163,7 +163,7 @@ def _pending_forward(result):
 
 
 RECONSTRUCTED_PERIOD = "reconstructed-inception"
-RECONSTRUCTED_LABEL = "Hypothetical original US basket excluding CPRX (not actual Alpha)"
+RECONSTRUCTED_LABEL = "Reconstructed US Alpha since inception (CPRX excluded; recorded rebalances)"
 
 
 def build_reconstructed_report(result):
@@ -174,11 +174,18 @@ def build_reconstructed_report(result):
             or result.get("price_basis") != "unadjusted_close_price_return"
             or result.get("sessions", 0) < 2 or not result.get("start") or not result.get("end")
             or result.get("holdings_count", 0) < 1
-            or result.get("initial_holdings_count") != result["holdings_count"] + 1):
+            or result.get("reconstruction_method") != "recorded_rebalances_excluding_cprx"
+            or result.get("initial_valid_holdings_count", 0) < 1
+            or result.get("initial_holdings_count") != result["initial_valid_holdings_count"] + 1):
         return None
     nav, benchmark = result.get("portfolio_nav"), result.get("benchmark_nav")
     if not all(isinstance(v, (int, float)) and isfinite(v) and v > 0 for v in (nav, benchmark)):
         return None
+    original = result.get("original_portfolio_nav")
+    original = original if isinstance(original, (int, float)) and isfinite(original) and original > 0 else None
+    warning = RECONSTRUCTED_LABEL + " — hypothetical historical performance, not an actual inception return."
+    if result.get("awaiting_through"):
+        warning += f" Verified closes through {result['end']}; awaiting {result['awaiting_through']}."
     return {
         "market": "US", "period": RECONSTRUCTED_PERIOD, "period_label": RECONSTRUCTED_LABEL,
         "status": "available", "benchmark": BENCHMARKS["US"], "hypothetical": True,
@@ -186,12 +193,19 @@ def build_reconstructed_report(result):
         "benchmark_return": benchmark / 100 - 1, "alpha": nav - benchmark,
         "excess_return": (nav - benchmark) / 100, "portfolio_nav": nav,
         "benchmark_nav": benchmark, "holdings_count": result["holdings_count"],
+        "reconstruction_method": result["reconstruction_method"],
+        "initial_valid_holdings_count": result["initial_valid_holdings_count"],
+        "original_portfolio_nav": original,
+        "original_portfolio_return": original / 100 - 1 if original is not None else None,
+        "original_alpha": original - benchmark if original is not None else None,
+        "original_holdings_count": result["initial_valid_holdings_count"] if original is not None else None,
         "as_of": session_close("US", result["end"]).isoformat(), "date_start": result["start"],
         "date_end": result["end"], "daily_complete": True, "omitted_special_sessions": [],
         "price_basis": result["price_basis"], "verified_cumulative": False,
-        "reason": "Counterfactual buy-and-hold of original valid constituents, equally weighted at inception. "
-                  "CPRX was excluded because it ceased trading before inception; no replacement was backdated.",
-        "coverage_warning": RECONSTRUCTED_LABEL,
+        "reason": "Reconstructed equal-weight-at-rebalance portfolio using recorded membership changes and "
+                  "verified closes. CPRX alone was excluded; later entrants were never backdated. "
+                  "The separate verified-forward report remains actual post-repair performance.",
+        "coverage_warning": warning,
     }
 
 
@@ -267,7 +281,7 @@ def get_verified_report(market, period):
             "status": "not_available", "benchmark": BENCHMARKS["US"], "hypothetical": True,
             "excluded_symbols": ["CPRX"], "portfolio_return": None, "benchmark_return": None,
             "alpha": None, "excess_return": None, "as_of": datetime.now(timezone.utc).isoformat(),
-            "holdings_count": 0, "reason": "Awaiting complete verified original-basket closes.",
+            "holdings_count": 0, "reason": "Awaiting verified closes for the reconstructed historical membership.",
             "verified_cumulative": False,
         }
     reason = ("US inception performance is incomplete: the recorded CPRX holding "

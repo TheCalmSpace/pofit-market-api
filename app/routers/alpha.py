@@ -140,6 +140,8 @@ def _build_performance_summary(market: str, period: str = "since-inception") -> 
 		**({
 			"hypothetical": report.get("hypothetical", False),
 			"excluded_symbols": report.get("excluded_symbols", []),
+			"reconstruction_method": report.get("reconstruction_method"),
+			"initial_valid_holdings_count": report.get("initial_valid_holdings_count"),
 			"period_label": report.get("period_label"),
 		} if period == "reconstructed-inception" else {}),
 		**({"forward_performance": _build_performance_summary("US", "verified-forward"),
