@@ -57,7 +57,11 @@ def test_entry_fallback_uses_exact_completed_bar_not_fetch_time(market, symbol, 
         SimpleNamespace(date=date(2026,12,28), close=1),
     ]
     now = datetime(2026,12,28,2,tzinfo=timezone.utc)
-    assert svc.ensure_alpha_entry_reference(symbol, market, "2026-12-24", now)
+    with patch("app.services.historical_price_service.HistoricalPriceService") as history:
+        history.return_value.get_verified_session_closes.return_value = {}
+        history.return_value.store_prices.return_value = 1
+        assert svc.ensure_alpha_entry_reference(symbol, market, "2026-12-24", now)
+        history.return_value.store_prices.assert_called_once()
     saved = svc.stock_data_repo.save.call_args.args[1]
     assert set(saved) == {"quote_json"}
     assert saved["quote_json"]["current_price"] == 100
@@ -73,7 +77,10 @@ def test_no_completed_bar_never_writes_quote():
     svc.stock_repo.get_by_symbol.return_value = {"exchange": "NSE"}
     svc.yahoo.get_historical_prices.return_value.prices = [SimpleNamespace(date=date(2026,12,23), close=100)]
     now = datetime(2026,12,28,2,tzinfo=timezone.utc)
-    assert not svc.ensure_alpha_entry_reference("ABC", "IN", "2026-12-24", now)
+    with patch("app.services.historical_price_service.HistoricalPriceService") as history:
+        history.return_value.get_verified_session_closes.return_value = {}
+        assert not svc.ensure_alpha_entry_reference("ABC", "IN", "2026-12-24", now)
+        history.return_value.store_prices.assert_not_called()
     svc.stock_data_repo.save.assert_not_called()
 
 

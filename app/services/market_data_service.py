@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import logging
 import math
 from typing import Any, Dict, Optional
 
@@ -19,6 +20,7 @@ from app.utils.market_timestamp import parse_market_timestamp
 from app.utils.symbol import BENCHMARK_SYMBOLS
 
 
+logger = logging.getLogger(__name__)
 CACHE_TTL = timedelta(hours=6)
 
 # A benchmark row holds a quote and nothing else. "partial" is the existing
@@ -210,19 +212,47 @@ class MarketDataService:
             return False
         resolved = self._yahoo_symbol_for(symbol.upper(), (stock.get("exchange") or "").upper())
         from app.services.historical_price_service import HistoricalPriceService
-        closes = HistoricalPriceService().get_verified_session_closes(symbol, session)
+        sessions = expected_sessions(market, datetime.fromisoformat(session).date())
+        if not sessions or sessions[-1] != session:
+            return False
+        previous_session = sessions[-2] if len(sessions) >= 2 else None
+        history = HistoricalPriceService()
+        closes = history.get_verified_session_closes(symbol, session)
         if session not in closes:
-            result = self.yahoo.get_historical_prices(resolved, period="5d", interval="1d")
-            closes = {}
-            for bar in result.prices or []:
-                try:
-                    day = str(bar.date)
-                    price = float(bar.close)
-                    if day <= session and math.isfinite(price) and price > 0:
-                        closes[day] = price
-                except (TypeError, ValueError, OverflowError):
+            # A short Yahoo window can lag or omit a bar that is available in
+            # the normal monthly daily-history response. Only retry a coverage
+            # gap, never a transport or budget failure, and never use another
+            # session's close as a substitute.
+            for period in ("5d", "1mo"):
+                result = self.yahoo.get_historical_prices(resolved, period=period, interval="1d")
+                bars = {}
+                for bar in result.prices or []:
+                    try:
+                        day = str(bar.date)
+                        price = float(bar.close)
+                        if day in (session, previous_session) and math.isfinite(price) and price > 0:
+                            bars[day] = {
+                                "date": day, "close": price, "open": getattr(bar, "open", None),
+                                "high": getattr(bar, "high", None), "low": getattr(bar, "low", None),
+                                "adj_close": getattr(bar, "adj_close", None), "volume": getattr(bar, "volume", None),
+                            }
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                if session not in bars:
+                    logger.info("Alpha %s entry reference %s: Yahoo %s missing completed %s",
+                                market, symbol, period, session)
                     continue
+                # Persist the newly acquired exact bar, not an older or open
+                # session. Future preflights and Alpha NAV recovery can reuse it.
+                if history.store_prices(symbol, [bars[session]], source="yahoo_alpha_daily") != 1:
+                    logger.warning("Alpha %s entry reference %s: verified close write failed for %s",
+                                   market, symbol, session)
+                    return False
+                closes = {day: bar["close"] for day, bar in bars.items()}
+                break
         if session not in closes:
+            logger.warning("Alpha %s entry reference %s: no verified close for %s",
+                           market, symbol, session)
             return False
 
         # Re-read before saving; a newer concurrent quote always wins.
@@ -235,8 +265,6 @@ class MarketDataService:
         quote = dict(existing)
         quote.setdefault("symbol", resolved)
         quote.setdefault("company_name", stock.get("company_name") or symbol)
-        sessions = expected_sessions(market, datetime.fromisoformat(session).date())
-        previous_session = sessions[-2] if len(sessions) >= 2 else None
         quote.update(current_price=closes[session],
                      previous_close=closes.get(previous_session),
                      market_timestamp=cutoff.isoformat())
