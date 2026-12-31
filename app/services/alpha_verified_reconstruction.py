@@ -215,15 +215,19 @@ def reconstruct_us_forward(end, events, prices, *, final_holdings=None):
     return {**result, **meta}
 
 
-def reconstruct_us_inception_without_cprx(official, prices):
-    """Explicit counterfactual: original valid constituents, fixed equal initial weights.
+def reconstruct_us_inception_without_cprx(official, events, prices):
+    """Reconstruct the historical rebalanced basket, excluding only CPRX.
 
-    CPRX ceased trading before inception; no other missing constituent is
-    silently dropped. No later pick is inserted into the initial basket.
-    This is not actual inception or rebalanced Alpha performance.
+    Replay the original ledger without CPRX's ADD/REMOVE events. The existing
+    close-based engine retains units between events and rebalances at the
+    recorded execution closes; later entrants are never backdated. After the
+    recorded vacancy repair, the same holdings and weight changes as verified
+    forward Alpha compound on the reconstructed NAV. This remains hypothetical
+    inception performance, not a replacement for the actual historical record.
     """
     base = {"market": "US", "period": "reconstructed-inception",
-            "hypothetical": True, "excluded_symbols": ["CPRX"]}
+            "hypothetical": True, "excluded_symbols": ["CPRX"],
+            "reconstruction_method": "recorded_rebalances_excluding_cprx"}
     blocked = lambda reason, **kw: {**base, "status": "blocked", "reason": reason, **kw}
     if (official.get("market") != "US" or official.get("status") != "audit_only"
             or official.get("daily_complete") is not True
@@ -232,27 +236,44 @@ def reconstruct_us_inception_without_cprx(official, prices):
     original = set(official.get("initial_holdings", []))
     if "CPRX" not in original or len(original) < 2:
         return blocked("unverified_original_cprx_membership")
-    members = sorted(original - {"CPRX"})
     try:
-        days = expected_sessions("US", date.fromisoformat(official["end"]))
+        end = date.fromisoformat(official["end"])
+        parsed = _parse_membership("US", events)
     except (KeyError, TypeError, ValueError):
+        return blocked("invalid_original_date_range_or_membership")
+    # Never silently exclude a future accidental reinsertion after the approved
+    # permanent exit. That would contradict the actual forward portfolio.
+    removal = next((e for e in parsed if e[0] >= US_FORWARD_APPROVED_FROM
+                    and e[2:] == ("CPRX", "REMOVE")), None)
+    if removal and any(e > removal and e[2:] == ("CPRX", "ADD") for e in parsed):
+        return blocked("cprx_reintroduced")
+    filtered = [e for e in events if e["symbol"].upper() != "CPRX"]
+    result = reconstruct("US", end, filtered, prices,
+                         final_holdings=set(official.get("final_holdings", [])) - {"CPRX"})
+    if result.get("status") != "audit_only":
+        return blocked(result.get("reason", "reconstructed_membership_invalid"))
+    if set(result["initial_holdings"]) != original - {"CPRX"}:
+        return blocked("reconstructed_initial_membership_mismatch")
+    if (result["start"], result["end"], result["sessions"]) != (
+            official.get("start"), official.get("end"), official.get("sessions")):
         return blocked("invalid_original_date_range")
-    if len(days) < 2 or days[0] != official.get("start") or len(days) != official.get("sessions"):
-        return blocked("invalid_original_date_range")
-    benchmark = BENCHMARKS["US"]
-    missing = {s: [d for d in days if positive_close(prices, s, d) is None]
-               for s in [*members, benchmark]}
-    missing = {s: d for s, d in missing.items() if d}
-    if missing:
-        return blocked("missing_counterfactual_closes", missing_prices=missing)
-    first, last = days[0], days[-1]
-    nav = 100 * sum(positive_close(prices, s, last) / positive_close(prices, s, first)
-                    for s in members) / len(members)
-    bench = 100 * positive_close(prices, benchmark, last) / positive_close(prices, benchmark, first)
-    return {**base, "status": "calculated", "start": first, "end": last,
-            "sessions": len(days), "daily_complete": True, "holdings_count": len(members),
-            "initial_holdings_count": len(original), "portfolio_nav": nav, "benchmark_nav": bench,
-            "price_basis": "unadjusted_close_price_return"}
+    if result["rebalanced"]["status"] != "calculated":
+        prefix = latest_verified_prefix("US", end, filtered, prices, result)
+        if prefix is None:
+            return blocked("missing_counterfactual_closes",
+                           missing_prices=result["rebalanced"]["missing_prices"])
+        result = prefix
+    latest = result["rebalanced"]["latest"]
+    original_latest = result["original"].get("latest")
+    return {**base, "status": "calculated", "start": result["start"], "end": result["end"],
+            "sessions": result["sessions"], "daily_complete": result["daily_complete"],
+            "holdings_count": latest["holdings_count"],
+            "initial_holdings_count": len(original),
+            "initial_valid_holdings_count": len(original) - 1,
+            "portfolio_nav": latest["portfolio_nav"], "benchmark_nav": latest["benchmark_nav"],
+            "original_portfolio_nav": (original_latest["portfolio_nav"] if original_latest else None),
+            "price_basis": result["price_basis"],
+            **({"awaiting_through": result["awaiting_through"]} if result.get("awaiting_through") else {})}
 
 
 def latest_verified_prefix(market, end, events, prices, result, *, forward=False):
@@ -397,7 +418,20 @@ def audit_cached_market(market, now=None):
         prefix = latest_verified_prefix(market, cutoff, events, prices, result["forward"], forward=True)
         if prefix:
             result["forward"]["latest_verified"] = prefix
-        result["reconstructed_inception"] = reconstruct_us_inception_without_cprx(result, prices)
+        reconstructed = reconstruct_us_inception_without_cprx(result, events, prices)
+        if (reconstructed["status"] == "blocked" and result.get("reason") == "missing_benchmark_sessions"
+                and benchmark_audit):
+            # A late index bar must not erase a previously complete reconstructed
+            # prefix. Keep the same inception anchor and clearly date the gap.
+            prefix_end = date.fromisoformat(benchmark_audit["end"])
+            prefix_close = session_close("US", prefix_end.isoformat())
+            prefix_events = [e for e in events
+                             if datetime.fromisoformat(str(e["performed_at"]).replace("Z", "+00:00")) <= prefix_close]
+            prefix_official = reconstruct("US", prefix_end, prefix_events, prices)
+            reconstructed = reconstruct_us_inception_without_cprx(prefix_official, prefix_events, prices)
+            if reconstructed["status"] == "calculated":
+                reconstructed["awaiting_through"] = sessions[-1]
+        result["reconstructed_inception"] = reconstructed
     return result
 
 
@@ -420,6 +454,7 @@ def summarize_audit(result):
         reconstructed = result["reconstructed_inception"]
         summary["reconstructed_inception"] = {
             k: reconstructed[k] for k in ("status", "reason", "start", "end", "holdings_count",
-                                           "hypothetical", "excluded_symbols") if k in reconstructed
+                                           "hypothetical", "excluded_symbols", "initial_valid_holdings_count",
+                                           "reconstruction_method", "awaiting_through") if k in reconstructed
         }
     return summary
