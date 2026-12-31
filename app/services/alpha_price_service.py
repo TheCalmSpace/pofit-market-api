@@ -11,7 +11,7 @@ from app.services.yahoo_egress import create_yahoo_service, EgressLimitError
 from app.services.alpha_close_dates import completed_date_cutoff, session_cutoff_timestamp, inception_timestamp, OFFICIAL_ALPHA_INCEPTION
 from app.repositories.alpha_history_repository import AlphaHistoryRepository
 from app.services.alpha_membership_audit import replay_symbols
-from app.services.alpha_verified_reconstruction import expected_sessions
+from app.services.alpha_verified_reconstruction import expected_sessions, SPECIAL
 from app.utils.symbol import resolve_yahoo_symbol
 
 logger = logging.getLogger(__name__)
@@ -109,7 +109,8 @@ class AlphaPriceService:
         cutoff = completed_date_cutoff(market, now or datetime.now(timezone.utc))
         benchmark = BENCHMARKS[market]
         report = {"market": market, "session": None, "previous_session": None,
-                  "stored": 0, "covered": [], "missing": [], "budget_paused": False}
+                  "stored": 0, "covered": [], "missing": [], "budget_paused": False,
+                  "unrecoverable_original": []}
         try:
             result = self.yahoo.get_historical_prices(benchmark, period="1mo", interval="1d")
             bars = self._completed_bars(result, cutoff)
@@ -139,20 +140,23 @@ class AlphaPriceService:
             )
             active = replay_symbols(prior)
             symbols = sorted(symbols | active)
-            # Keep currently active and just-removed holdings first. Also
-            # refresh original-only Indian holdings every session instead of
-            # relying on the capped historical recovery batch to catch up.
-            if market == "IN":
-                try:
-                    official_days = expected_sessions(market, date.fromisoformat(session))
-                    if official_days:
-                        inception = AlphaHistoryRepository().get_events_before(
-                            market, session_cutoff_timestamp(market, date.fromisoformat(official_days[0])),
-                            since=inception_timestamp(market),
-                        )
-                        symbols.extend(sorted(replay_symbols(inception) - set(symbols)))
-                except ValueError:
-                    logger.warning("Original close acquisition is outside the verified calendar")
+            # The original and reconstructed-inception comparisons need their
+            # original-only holdings too, in both markets. Keep the active and
+            # just-removed names first, and skip permanent pre-inception exits.
+            try:
+                official_days = expected_sessions(market, date.fromisoformat(session))
+                if official_days:
+                    inception = AlphaHistoryRepository().get_events_before(
+                        market, session_cutoff_timestamp(market, date.fromisoformat(official_days[0])),
+                        since=inception_timestamp(market),
+                    )
+                    for original_symbol in sorted(replay_symbols(inception) - set(symbols)):
+                        if _unrecoverable_historical_symbol(market, original_symbol):
+                            report["unrecoverable_original"].append(original_symbol)
+                        else:
+                            symbols.append(original_symbol)
+            except ValueError:
+                logger.warning("Original close acquisition is outside the verified calendar")
             if not symbols:
                 report["missing"].append("no_holdings")
                 return report
@@ -261,7 +265,7 @@ class AlphaPriceService:
         benchmark = BENCHMARKS[market]
         report = {"market": market, "benchmark_sessions": 0, "latest_session": None,
                   "covered": [], "missing": {}, "attempted": [], "stored": 0,
-                  "budget_paused": False, "reason": None}
+                  "budget_paused": False, "reason": None, "missing_benchmark": []}
         period = self._history_period(start, cutoff)
         if not period or cutoff < start:
             report["reason"] = "inception_outside_supported_price_window"
@@ -270,28 +274,39 @@ class AlphaPriceService:
             raise ValueError("Alpha historical batch must contain 1 to 6 symbols")
         missing = {}
         try:
-            # Read only explicitly completed daily bars. Request a longer
-            # benchmark window when its inception coverage is missing.
+            # Checking only the oldest/latest cached dates leaves an internal
+            # missing regular session unrecoverable once it ages out of the
+            # recent one-month price job. Compare the exact validated calendar.
+            try:
+                expected = set(expected_sessions(market, cutoff))
+            except ValueError:
+                report["reason"] = "outside_validated_calendar"
+                return report
+            required_benchmark = expected - SPECIAL[market]
             known = self.price_service.verified_close_dates([benchmark], start, cutoff)
-            sessions = known.get(benchmark, set())
-            if (not sessions or date.fromisoformat(min(sessions)) > start + timedelta(days=7)
-                    or date.fromisoformat(max(sessions)) < cutoff - timedelta(days=4)):
-                result = self.yahoo.get_historical_prices(benchmark, period=period, interval="1d")
-                bars = [p for p in self._completed_bars(result, cutoff)
-                        if p["date"] >= start.isoformat()]
-                if not bars:
-                    report["reason"] = "benchmark_history_unavailable"
-                    return report
-                missing_bars = [p for p in bars if p["date"] not in sessions]
-                if missing_bars:
-                    stored = self.price_service.store_prices(benchmark, missing_bars, source="yahoo_alpha_daily")
-                    if stored != len(missing_bars):
-                        report["reason"] = "benchmark_history_write_incomplete"
-                        return report
-                    report["stored"] += stored
-                    sessions |= {p["date"] for p in missing_bars}
-            if (len(sessions) < 2 or date.fromisoformat(min(sessions)) > start + timedelta(days=7)
-                    or date.fromisoformat(max(sessions)) < cutoff - timedelta(days=4)):
+            sessions = set(known.get(benchmark, set())) & expected
+            missing_benchmark = required_benchmark - sessions
+            report["missing_benchmark"] = sorted(missing_benchmark)
+            if missing_benchmark:
+                window = self._history_period(date.fromisoformat(min(missing_benchmark)), cutoff)
+                if window:
+                    result = self.yahoo.get_historical_prices(benchmark, period=window, interval="1d")
+                    missing_bars = [p for p in self._completed_bars(result, cutoff)
+                                    if p["date"] in expected - sessions]
+                    if missing_bars:
+                        stored = self.price_service.store_prices(benchmark, missing_bars, source="yahoo_alpha_daily")
+                        if stored != len(missing_bars):
+                            report["reason"] = "benchmark_history_write_incomplete"
+                            return report
+                        report["stored"] += stored
+                        sessions |= {p["date"] for p in missing_bars}
+                report["missing_benchmark"] = sorted(required_benchmark - sessions)
+                if report["missing_benchmark"]:
+                    report["reason"] = "benchmark_history_incomplete"
+            # Continue recovering constituent coverage for available sessions
+            # when a provider still omits one benchmark bar. The exact-date
+            # audit alone decides whether a report is publishable.
+            if len(sessions) < 2:
                 report["reason"] = "benchmark_history_incomplete"
                 return report
             report["benchmark_sessions"] = len(sessions)
