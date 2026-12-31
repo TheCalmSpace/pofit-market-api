@@ -1,9 +1,11 @@
 import logging
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.combining import OrTrigger
+from apscheduler.triggers.cron import CronTrigger
 
 from app.services.daily_top_picks_service import DailyTopPicksService
 from app.services.automation_mode import coordinated_automation
@@ -333,6 +335,32 @@ def _audit_alpha_from_cache(market: str):
 	logger.info("Alpha cached-price audit %s: %s", market, audit)
 
 
+# Reuse one retry job per market (and its max_instances guard). Times are
+# deliberately before the earliest local opening in either DST regime.
+_RANKING_RETRY_TIMES = {"IN": ((8, 45), (9, 5)), "US": ((12, 30), (18, 20))}
+_RANKING_INITIAL_TIMES = {"IN": (8, 0), "US": (9, 30)}
+
+
+def _ranking_retry_schedule(market: str, now: datetime):
+	"""Bounded late pre-open retry and restart catch-up, in IST."""
+	zone = ZoneInfo("Asia/Kolkata")
+	local = now.astimezone(zone)
+	triggers = [
+		CronTrigger(hour=hour, minute=minute, timezone=zone)
+		for hour, minute in _RANKING_RETRY_TIMES[market]
+	]
+	options = {"trigger": OrTrigger(triggers)}
+	# A restart after the morning job should not wait several hours to
+	# recover. Leave at least five minutes before the last scheduled retry;
+	# otherwise let that cron fire. The reconciliation itself still enforces
+	# the actual market calendar and checks the clock again before writing.
+	earliest = datetime.combine(local.date(), time(*_RANKING_INITIAL_TIMES[market]), tzinfo=zone)
+	latest = datetime.combine(local.date(), time(*_RANKING_RETRY_TIMES[market][-1]), tzinfo=zone)
+	if earliest + timedelta(minutes=5) <= local <= latest - timedelta(minutes=5):
+		options["next_run_time"] = local + timedelta(minutes=2)
+	return options
+
+
 def start_scheduler():
 	global _scheduler_started
 
@@ -363,10 +391,11 @@ def start_scheduler():
 			scheduler.add_job(prepare_alpha_entry_references, trigger="cron", hour=hour, minute=minute,
 				args=[market], id=f"alpha_entry_refs_{market.lower()}", replace_existing=True,
 				coalesce=True, max_instances=1, misfire_grace_time=180)
-		for market, hour, minute in (("IN", 8, 45), ("US", 12, 30)):
-			scheduler.add_job(retry_daily_rankings, trigger="cron", hour=hour, minute=minute,
+		for market in ("IN", "US"):
+			scheduler.add_job(retry_daily_rankings,
+				**_ranking_retry_schedule(market, datetime.now(ZoneInfo("Asia/Kolkata"))),
 				args=[market], id=f"top_picks_retry_{market.lower()}", replace_existing=True,
-				coalesce=True, max_instances=1, misfire_grace_time=300)
+				coalesce=True, max_instances=1, misfire_grace_time=180)
 	else:
 		scheduler.add_job(
 			sync_nse_universe,
