@@ -161,7 +161,7 @@ def test_reconstructed_is_separate_from_actual_us_inception():
     from app.services.alpha_verified_reconstruction import reconstruct_us_inception_without_cprx
     official = reconstruct("US", end, events, prices)
     assert official["original"]["status"] == "incomplete"
-    reconstructed = reconstruct_us_inception_without_cprx(official, prices)
+    reconstructed = reconstruct_us_inception_without_cprx(official, events, prices)
     assert reconstructed["holdings_count"] == 2 and reconstructed["initial_holdings_count"] == 3
     assert isclose(reconstructed["portfolio_nav"], 115)
     official["reconstructed_inception"] = reconstructed
@@ -174,7 +174,7 @@ def test_reconstructed_is_separate_from_actual_us_inception():
         assert report["hypothetical"] and report["excluded_symbols"] == ["CPRX"]
         assert not report["verified_cumulative"] and isclose(report["portfolio_return"], 15)
         del prices["B"][days[1]]
-        official["reconstructed_inception"] = reconstruct_us_inception_without_cprx(official, prices)
+        official["reconstructed_inception"] = reconstruct_us_inception_without_cprx(official, events, prices)
         assert official["reconstructed_inception"]["status"] == "blocked"
         reporting.record_verified_audit("US", official)
         assert alpha.performance("US")["reconstructed_inception"]["portfolio_return"] is None
@@ -381,3 +381,74 @@ def test_cached_us_index_is_read_even_when_portfolio_membership_mismatches():
         result = audit_cached_market("US", datetime(2026, 9, 16, 1, tzinfo=timezone.utc))
     assert result["reason"] == "membership_mismatch"
     assert isclose(result["benchmark_audit"]["benchmark_nav"], 99)
+
+
+def test_reconstructed_inception_uses_only_recorded_entry_dates_and_preserves_missing_prefix():
+    from app.services.alpha_verified_reconstruction import reconstruct_us_inception_without_cprx
+    end = date(2026, 9, 16)
+    days = expected_sessions("US", end)
+    events = [
+        {"id": i, "symbol": s, "action": "ADD", "performed_at": "2026-09-13T12:00:00Z"}
+        for i, s in enumerate(["A", "B", "CPRX"], 1)
+    ] + [
+        {"id": 4, "symbol": "CPRX", "action": "REMOVE", "performed_at": "2026-09-15T12:00:00Z"},
+        {"id": 5, "symbol": "C", "action": "ADD", "performed_at": "2026-09-15T12:00:00Z"},
+    ]
+    prices = {"^IXIC": dict.fromkeys(days, 100),
+              "A": dict(zip(days, [100, 110, 121])),
+              "B": dict.fromkeys(days, 100),
+              "C": {days[1]: 100, days[2]: 120}}
+    official = reconstruct("US", end, events, prices)
+    result = reconstruct_us_inception_without_cprx(official, events, prices)
+    assert result["status"] == "calculated"
+    assert result["initial_valid_holdings_count"] == 2 and result["holdings_count"] == 3
+    # C has no inception close; it enters only on the actual recorded date.
+    assert isclose(result["portfolio_nav"], 115.5)
+    assert isclose(result["original_portfolio_nav"], 110.5)
+    report = reporting.build_reconstructed_report(result)
+    assert report["hypothetical"] and not report["verified_cumulative"]
+    assert isclose(report["portfolio_return"], .155)
+    assert report["initial_valid_holdings_count"] == 2
+    # The provider is late for C on the final day. Keep the contiguous prefix,
+    # not a zero return, a silent exclusion or a fake current NAV.
+    del prices["C"][days[-1]]
+    result = reconstruct_us_inception_without_cprx(reconstruct("US", end, events, prices), events, prices)
+    assert result["end"] == days[1] and result["awaiting_through"] == days[2]
+    assert isclose(result["portfolio_nav"], 105)
+    assert days[2] in reporting.build_reconstructed_report(result)["coverage_warning"]
+    # A missing valid constituent before the first calculated return blocks it.
+    del prices["B"][days[1]]
+    result = reconstruct_us_inception_without_cprx(reconstruct("US", end, events, prices), events, prices)
+    assert result["status"] == "blocked"
+
+
+def test_reconstructed_post_exit_returns_match_verified_forward():
+    from app.services.alpha_verified_reconstruction import (
+        reconstruct_us_inception_without_cprx, reconstruct_us_forward)
+    end = date(2026, 12, 30)
+    days = expected_sessions("US", end)
+    symbols = [f"A{i}" for i in range(14)]
+    events = [{"id": i, "symbol": s, "action": "ADD", "performed_at": "2026-09-13T12:00:00Z"}
+              for i, s in enumerate([*symbols, "CPRX"], 1)]
+    events += [
+        {"id": 16, "symbol": "CPRX", "action": "REMOVE", "performed_at": "2026-12-27T12:00:00Z"},
+        {"id": 17, "symbol": "NEW", "action": "ADD", "performed_at": "2026-12-27T12:00:00Z"},
+    ]
+    prices = {"^IXIC": dict.fromkeys(days, 100)}
+    for i, symbol in enumerate([*symbols, "NEW"], 1):
+        prices[symbol] = {day: 100 + j * i / 10 for j, day in enumerate(days)
+                          if symbol != "NEW" or day >= "2026-12-28"}
+    official = reconstruct("US", end, events, prices)
+    full = reconstruct_us_inception_without_cprx(official, events, prices)
+    baseline = date(2026, 12, 28)
+    anchor = reconstruct_us_inception_without_cprx(reconstruct("US", baseline, events, prices), events, prices)
+    forward = reconstruct_us_forward(end, events, prices)
+    assert full["holdings_count"] == 15 and full["initial_valid_holdings_count"] == 14
+    assert isclose(full["portfolio_nav"] / anchor["portfolio_nav"],
+                   forward["rebalanced"]["latest"]["portfolio_nav"] / 100)
+    assert official["rebalanced"]["status"] == "incomplete"
+    # A future erroneous CPRX re-add must not be silently dropped.
+    events.append({"id": 18, "symbol": "CPRX", "action": "ADD",
+                   "performed_at": "2026-12-30T12:00:00Z"})
+    result = reconstruct_us_inception_without_cprx(reconstruct("US", end, events, prices), events, prices)
+    assert result["status"] == "blocked" and result["reason"] == "cprx_reintroduced"
