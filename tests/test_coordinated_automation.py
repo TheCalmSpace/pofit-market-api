@@ -4,6 +4,8 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from app.services.alpha_close_dates import completed_date_cutoff, session_cutoff_timestamp
 from app.services.alpha_price_service import AlphaPriceService
 from app.services.historical_price_service import HistoricalPriceService
@@ -260,3 +262,45 @@ def test_growth_confidence_is_coverage_based_not_score_based():
     assert growth_coverage({"growth": {"revenue_cagr_3y": 0, "eps_cagr_3y": -10,
                                       "free_cash_flow_cagr_3y": 5}})["growth_confidence"] == "high"
 
+
+
+@pytest.mark.parametrize("market,first,late", [
+    ("IN", (8, 45), (9, 5)),
+    ("US", (12, 30), (18, 20)),
+])
+def test_ranking_retry_schedule_has_two_premarket_attempts_and_restart_recovery(market, first, late):
+    from zoneinfo import ZoneInfo
+    from app.scheduler import _ranking_retry_schedule
+    zone = ZoneInfo("Asia/Kolkata")
+    now = datetime(2026, 12, 31, 6, tzinfo=zone)
+    schedule = _ranking_retry_schedule(market, now)
+    assert "next_run_time" not in schedule
+    trigger = schedule["trigger"]
+    initial = trigger.get_next_fire_time(None, now)
+    assert (initial.hour, initial.minute) == first
+    second = trigger.get_next_fire_time(initial, initial)
+    assert (second.hour, second.minute) == late
+    restart = initial + timedelta(minutes=5)
+    assert _ranking_retry_schedule(market, restart)["next_run_time"] == restart + timedelta(minutes=2)
+    assert "next_run_time" not in _ranking_retry_schedule(market, second + timedelta(minutes=1))
+
+
+def test_us_close_job_also_fills_original_only_holdings():
+    svc = AlphaPriceService.__new__(AlphaPriceService)
+    svc.yahoo = MagicMock()
+    svc.yahoo.get_historical_prices.return_value = response()
+    svc.price_service = MagicMock()
+    svc.price_service.store_prices.side_effect = lambda symbol, rows, source: len(rows)
+    svc.price_service.has_verified_daily_bars.return_value = False
+    svc._resolve_symbol = lambda s: s
+    with patch("app.services.alpha_price_service.supabase") as db, patch("app.services.alpha_price_service.AlphaHistoryRepository") as history:
+        db.table.return_value.select.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[{"symbol": "NEW"}])
+        history.return_value.get_events_before.side_effect = [
+            [{"symbol": "OLD", "action": "ADD"}],
+            [{"symbol": "ORIGINAL", "action": "ADD"}, {"symbol": "CPRX", "action": "ADD"}],
+        ]
+        report = svc.refresh_recent_market("US", datetime(2026, 12, 23, 9, tzinfo=timezone.utc))
+    assert set(report["covered"]) == {"^IXIC", "NEW", "OLD", "ORIGINAL"}
+    assert report["unrecoverable_original"] == ["CPRX"] and not report["missing"]
+    assert [call.args[0] for call in svc.yahoo.get_historical_prices.call_args_list] == [
+        "^IXIC", "NEW", "OLD", "ORIGINAL"]
