@@ -1,206 +1,131 @@
 # POFIT Market API
 
-Production-ready FastAPI backend for POFIT market data.
+Main India + USA equity research backend. FastAPI on Oracle, Supabase for data,
+GitHub Actions for catalogue/CI, and the separate POFIT web frontend. The
+running service does not depend on ChatGPT or Lovable credits. FnO and Personal
+are separate projects; never deploy their code through this service.
 
-## Project structure
+## What runs automatically
 
-```text
-pofit-market-api/
-app/
-    __init__.py
-    main.py
-    routers/
-        __init__.py
-        quote.py
-        search.py
-        historical.py
-    services/
-        __init__.py
-        yahoo_service.py
-    models/
-        __init__.py
-        quote.py
-requirements.txt
-README.md
-```
+Production uses `POFIT_AUTOMATION_OWNER=oracle` (confirm at
+`GET /health/automation`). Keep the matching GitHub repository variable set to
+`oracle` so the Actions score fallback does not duplicate work.
 
-## Setup
-
-```powershell
-cd pofit-market-api
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-uvicorn app.main:app --reload
-```
-
-The API will be available at `http://127.0.0.1:8000`.
-
-## Endpoints
-
-```text
-GET /                         Health check
-GET /quote/{symbol}           Current quote data
-GET /search?q={query}         Symbol search
-GET /historical/{symbol}      Historical OHLCV data
-```
-
-Historical data supports optional query parameters:
-
-```text
-GET /historical/AAPL?period=1mo&interval=1d
-```
-
-## Example responses
-
-```json
-{
-  "status": "POFIT Market API is running",
-  "version": "1.0.0"
-}
-```
-
-```json
-{
-  "symbol": "AAPL",
-  "company_name": "Apple Inc.",
-  "current_price": 210.0,
-  "currency": "USD",
-  "exchange": "NMS",
-  "market_cap": 3150000000000,
-  "previous_close": 209.5
-}
-```
-
-## Error handling
-
-Invalid symbols return `404`.
-Invalid request parameters return `400`.
-Yahoo Finance availability issues return `503`.
-
-## Extension notes
-
-Business logic lives in `app/services/yahoo_service.py`, while routers only translate HTTP requests into service calls. Future features such as financials, balance sheet, cash flow, income statement, and GARP scoring can be added by creating new service methods, Pydantic models, and routers without changing the existing route contracts.
-
-## Maintenance and automated refresh
-
-- **Universe Sync** runs at 02:30 UTC. Main catalogue synchronization has its own job;
-  the Personal checkout and downstream sync run only after it succeeds. A missing
-  or expired Personal token must not prevent Main catalogue updates.
-- **Score Sync** runs at 03:00 UTC. The persistent score queue uses due dates,
-  cooldowns, renewable-by-due-date completed jobs and leased claims. A budget
-  refusal defers the current job and stops the batch. A stored score is not a
-  successful newly calculated score.
-- **Oracle scheduler** currently handles NSE sync, bounded ingestion, top picks
-  and Alpha snapshots. These still overlap with Actions; do not disable either
-  schedule until production ownership and ledger limits have been verified.
-- **Price-only refresh**: `python run_price_refresh.py --dry-run --limit 25` is
-  read-only. Omit `--dry-run` for a bounded refresh; use `--symbol RELIANCE`
-  to target one known stock. Quote-only writes must not change research fields
-  or manufacture a provider timestamp. A missing market timestamp means
-  freshness is unverified, not a live price.
-- **Limits**: the Yahoo/NSE SQLite ledger is host-local, not a project-wide
-  billable-egress meter. Never erase the ledger to force a refresh. Measure
-  Oracle, Supabase and Actions traffic against the 5 GB monthly ceiling before
-  increasing scope or frequency.
-
-Maintenance changes should be tested using mock data and reviewed on a branch
-before production deployment. The historical Alpha reconciliation window and
-scoring methodology are unchanged. Do not run historical writes to recover
-from missing prices.
-
-### What updates what?
-
-| Data | Source / owner | How to check |
+| Task | Owner | Schedule (IST) |
 |---|---|---|
-| Stock catalogue | Universe Sync | `GET /search?q=RELIANCE` |
-| Research scores | Score Sync / persistent queue | `GET /score/RELIANCE` — check the actual calculation timestamp |
-| Quotes | Price refresh / market cache | `GET /quote/RELIANCE` — check provider market timestamp |
-| Alpha holdings | Top Picks / portfolio reconciliation | `GET /alpha/india` and `GET /alpha/us` |
-| Alpha performance | Trading-session NAV snapshots | `GET /alpha/performance-report?market=IN&period=since-inception` |
+| India/USA catalogue sync | GitHub Universe Sync, main catalogue job | 08:00 |
+| Score and quote rotation | Oracle, persistent queue | 01:15, 05:15, 09:15, 13:15, 17:15, 21:15 |
+| India Top 50 | Oracle | 08:00 |
+| USA Top 50 | Oracle | 09:30 |
+| India Alpha entry-reference preparation | Oracle | 07:05 |
+| USA Alpha entry-reference preparation | Oracle | 09:05 |
+| India ranking/Alpha retry | Oracle | 08:45, 09:05 |
+| USA ranking/Alpha retry | Oracle | 12:30, 18:20 |
+| India verified daily closes and report audit | Oracle | 19:30, 20:30 |
+| USA verified daily closes and report audit | Oracle | 07:30, 08:30 |
+| Deployment check | Oracle systemd timer | every 15 minutes |
 
-The Alpha holdings API now reads the latest valid stored score for each member.
-Its `score_status` is fresh, stale or unverified (fresh means calculated
-within seven days). Score updates never change portfolio entry facts. The
-score queue enrolls new active symbols and prioritizes due Alpha holdings.
-Ranking retains its previous result when no eligible picks are found.
+Times are scheduled attempts, not guaranteed successful writes. Exchange
+calendar and pre-open guards decide whether Alpha may change membership;
+after-close jobs verify completed market dates. The calendar is validated
+through 2027; review it before the next year. No historical event is backdated.
+The scheduler also performs bounded startup catch-up and rehydrates the public
+report from the verified cache.
 
-The shared Yahoo transport enforces a separate bounded allowance for each
-operation. Nested calls share that allowance; the SQLite daily allowance
-continues across operations and processes on the same host.
+## One health check
 
-### Troubleshooting checklist
+On Oracle, from the service checkout (not the FnO checkout):
 
-1. Check the running revision with `git rev-parse HEAD` and
-   `git status --short`; compare against the intended release.
-2. Check API responses, not just HTTP status: a missing score, stale quote,
-   or incomplete NAV is not proof of fresh market data.
-3. Check GitHub Actions for the latest Universe Sync and Score Sync outcomes.
-   Review completion, failure and budget-pause counts.
-4. On the service host use `systemctl status pofit.service --no-pager` and
-   `journalctl -u pofit.service -n 200 --no-pager`.
-5. Use the price refresh dry-run (above) before requesting an actual refresh.
-   Do not restart repeatedly, delete the ledger, or force historical writes.
-6. Treat Alpha score freshness and Alpha return accuracy separately.
-   A newly calculated research score does not establish a verified daily NAV.
+```bash
+cd /home/ubuntu/pofit-market-api
+git rev-parse --short HEAD
+systemctl is-active pofit.service
+.venv/bin/python run_health_check.py
+```
 
-Do not expose environment secrets in logs or support requests. A successful
-test run does not demonstrate production freshness; verify the scheduled
-jobs and their timestamps after deployment.
+Public read-only checks:
 
-### Coordinated automation (opt-in rollout)
+- `GET /health/automation` — owner, scheduler, last score run, Alpha audits and
+  local egress accounting.
+- `GET /daily-top-picks/india`, `GET /daily-top-picks/usa` — check generation,
+  50 unique ranked symbols, no duplicate ranks.
+- `GET /alpha/india`, `GET /alpha/us` — 15 members each, score freshness
+  distinct from entry facts.
+- `GET /alpha/performance-report?market=IN&period=1m` (also US and other
+  periods) — fractional returns, dates, status, benchmark, and coverage.
+- `GET /alpha/performance` — percentage summary (not fractional). Do not
+  multiply those summary returns by 100 again.
+- `GET /score/RELIANCE` / `GET /score/AAPL` — score, input coverage,
+  calculation time. `GET /quote/{symbol}` — price and market timestamp.
 
-The legacy scheduler remains the default until production verification.
-With `POFIT_AUTOMATION_OWNER=oracle` in the service environment:
+A HTTP 200 alone does not prove a fresh price or valid return. Check the result,
+date, and status. A queue with pending entries is not a failed scheduler.
+Completed jobs renew when due. Insufficient fundamentals and provider failures
+are deferred instead of deleting the last valid data.
 
-- GitHub Universe Sync remains responsible for the main catalogue and Personal
-  synchronization; the Oracle duplicate universe run is not registered.
-- The persistent score queue runs on Oracle every four hours (01:15, 05:15,
-  09:15, 13:15, 17:15 and 21:15 IST); the old NSE-only full ingestion is disabled.
-- Rankings run at their existing times using stored scores and bounded quote
-  refreshes. The scheduled historical NAV writer is intentionally paused in
-  this mode until the existing NAV series is reconciled and independently validated.
-- Alpha close-price acquisition runs at 19:30 IST for India and 07:30 IST for
-  the US, using market-local session dates and completed benchmark bars.
-  These jobs store daily prices, not performance claims.
-- Public quote requests use a price-only refresh instead of downloading
-  financial statements. Historical requests validate their time window and
-  never write intraday bars into the daily cache.
+## Alpha rules
 
-**Cutover sequence:** verify Universe Sync succeeds on main, verify the
-persistent queue is accessible, deploy the tested release to a single Oracle
-scheduler process, and enable the service environment setting. Set the
-GitHub repository variable `POFIT_AUTOMATION_OWNER=oracle` at the same
-cutover so the Score Sync workflow does not compete. Confirm both owners
-and the job outcomes before treating the rollout as complete. Restore both
-settings to `legacy` if the coordinated scheduler cannot be verified.
-Do not enable the new mode before accepting the temporary NAV-publication
-pause. This avoids extending an unverified historical baseline.
+- NIFTY 50 (`^NSEI`) for India, NASDAQ Composite (`^IXIC`) for USA.
+- NAV starts at 100 on the first completed official close: India 15 September
+  2026, USA 14 September 2026. Cumulative price returns compound, with equal
+  weights on recorded rebalances and drifting weights between them. No dividends
+  or trading costs are modeled; this is research performance, not real trading.
+- Rolling periods use the last completed close on or before the exact calendar
+  lookback. Do not shorten a period just to display a number. Six months and one
+  year remain unavailable until sufficient history exists.
+- For the historical USA portfolio, CPRX was an invalid inception constituent.
+  Actual inception performance stays unavailable. Reconstructed returns
+  excluding CPRX are hypothetical, using recorded rebalances without backdating
+  replacements. Actual forward tracking starts at the verified 28 December
+  2026 close. Display independent benchmark values even when portfolio values
+  are unavailable.
+- Missing provider data is not zero return. Carry the last verified result,
+  with its date and coverage warning. Never invent a historical close or mutate
+  the ledger to remove a historical error.
+- Ordinary rebalances use today's complete Top 50 and verified references.
+  Membership and recorded events must agree. The ranked-fallback improvement
+  (PR #35) adds a final pre-open attempt: a missing candidate may be skipped,
+  an unpriceable incumbent retained, and transport/budget failures defer the
+  whole change. The new service-role RPC must exist before enabling that code.
+- The consolidated `/alpha/performance-periods?market=IN|US` endpoint and
+  reconstructed monthly report (PR #36) are pending release at this guide's
+  preparation. Clients should prefer actual returns, label reconstructed
+  reports, and use N/A for missing data.
 
-**One operational overview:** run `python run_health_check.py` on the
-backend host. It is read-only and summarizes queue counts, Alpha score
-freshness, last stored NAV dates and the host-local budget. It does not
-prove price accuracy, full universe refresh, or project-wide billed egress.
+## Growth and resource limits
 
-**Alpha close acquisition:** `python run_alpha_closes.py --market IN` is
-a no-write plan. Add `--refresh` only to acquire completed daily prices.
-The same command supports US. It reports incomplete coverage/budget pauses
-and does not alter holdings, scores or NAVs.
+The v1 scoring formula is unchanged. Growth metadata distinguishes available,
+partial, missing and unverified inputs for revenue, EPS and free-cash-flow
+3-year CAGR. A real numeric zero is not a missing input. Provider gaps must
+not be treated as evidence of zero growth. Preserve last-known-good scores.
+Do not force a full universe refresh or raise resource limits to clear backlog.
+Daily ledger is host-local, with operation and monthly safeguards; it is not
+the provider's total billable-egress meter. Never clear the budget ledger.
 
-### Interpreting growth scores
+## Safe maintenance
 
-The v1 scoring formula is unchanged. The score endpoint and the enriched
-Alpha holdings now include `growth_input_status` and `growth_input_count`
-for the three 3-year CAGR inputs. `missing` means none of those inputs is
-available; `partial` means only some exist; `unverified` means no metrics
-record was available. A genuine numeric zero is counted as an input.
-Clients should present missing inputs as unavailable, not as evidence of
-zero business growth. No historical score or ranking is recomputed by this
-metadata change.
+1. Use a branch and review the exact diff. Run `python -m pytest -q tests`
+   against test-only configuration, never production credentials.
+2. Require green Maintenance regression tests for the exact PR head and
+   the resulting main SHA. Add isolated PostgreSQL regression for SQL changes.
+3. Apply database migrations only after specific approval, schema and grants
+   checks. Additive RPCs must be installed before callers are deployed.
+4. The Oracle deployment timer fast-forwards approved code-only changes after
+   green main CI, restarts pofit.service, checks health, and rolls back on
+   failure. SQL/workflow/dependency/documentation changes require a controlled
+   manual handoff; do not weaken its file allowlist or CI/health gates.
+5. Verify both markets, all periods, scores and freshness on the live site.
+   Observe actual next pre-open retry outcomes before declaring them healthy.
+6. For a failure: inspect `journalctl -u pofit.service -n 100 --no-pager` and
+   `journalctl -u pofit-deploy.service -n 20 --no-pager`. Do not repeatedly
+   restart, reset the budget or backfill production rows. Stop unsafe changes.
 
-Before a coordinated-mode rebalance, replay the event history and compare it
-with the current holdings. An inconsistent history pauses membership changes
-without suppressing score refresh or daily price acquisition. The health
-report identifies history-only and portfolio-only symbols. Never manufacture
-missing historical REMOVE/ADD events or publish a retrospective NAV from an
-unverified portfolio ledger.
+## Keep the repository lean
+
+Runtime lives in `app/`: routers (HTTP), services (policy/automation),
+repositories (storage), models (response contracts). Keep migrations, CI and
+tests as audit/security artifacts. Use `run_health_check.py` as the standard
+read-only diagnostic; other historical scripts are not normal operations.
+Deprecated scripts and legacy code are retained until a dependency inventory,
+backup, and explicit deletion approval are complete. This documentation branch
+does not remove files or change runtime behavior.
