@@ -174,9 +174,98 @@ class AlphaPortfolioService:
             return len(current_symbols)
         if missing:
             raise RuntimeError(f"Alpha {market} awaiting completed reference prices: {', '.join(missing)}")
+        # A missing exit reference must not force a normal rebalance either.
+        with priority_market_data():
+            for symbol in current_symbols:
+                if symbol not in picked and not self.market.ensure_alpha_entry_reference(
+                        symbol, market, reference, now):
+                    missing.append(symbol)
+        if missing:
+            raise RuntimeError(f"Alpha {market} awaiting completed exit reference prices: {', '.join(missing)}")
+        if live_clock and self._preopen_reference_session(market, datetime.now(timezone.utc)) != reference:
+            return len(current_symbols)
         # The RPC checks the latest ranking and official history again under
         # lock, then validates a provider-dated price for every new member.
         return self.alpha_repo.reconcile_verified(market, current_symbols, picked, reference)
+
+    def reconcile_ranked_fallback(self, market: str, picks, now=None) -> int:
+        """Final pre-open retry only: choose the highest-ranked feasible basket.
+
+        A symbol-specific coverage gap may be skipped for this cycle. Budget,
+        transport, calendar and database failures defer the whole mutation.
+        The atomic RPC independently checks the same ranking and references.
+        """
+        from app.services.yahoo_run_scope import priority_market_data
+        from app.services.yahoo_service import SymbolNotFoundError
+
+        live_clock = now is None
+        now = now or datetime.now(timezone.utc)
+        final_retry = {"IN": time(9, 5), "US": time(18, 20)}[market]
+        ist_now = now.astimezone(ZoneInfo("Asia/Kolkata"))
+        reference = self._preopen_reference_session(market, now)
+        if reference is None or ist_now.time() < final_retry:
+            return self.ALPHA_SIZE
+        current = [row["symbol"].upper() for row in self.alpha_repo.get_all(market)]
+        ranked = [row["symbol"].upper() for row in picks]
+        stamps = {row.get("generated_at") for row in picks}
+        if (len(current) != self.ALPHA_SIZE or len(set(current)) != self.ALPHA_SIZE
+                or len(ranked) != 50 or len(set(ranked)) != 50
+                or [row.get("rank") for row in picks] != list(range(1, 51))
+                or len(stamps) != 1 or None in stamps):
+            raise ValueError("Fallback requires 15 holdings and one complete Top 50")
+        generation = datetime.fromisoformat(str(next(iter(stamps))).replace("Z", "+00:00"))
+        if (generation.tzinfo is None or generation > now
+                or generation.astimezone(ist_now.tzinfo).date() != ist_now.date()):
+            raise ValueError("Fallback requires today's completed ranking")
+
+        def check_window():
+            if live_clock and self._preopen_reference_session(
+                    market, datetime.now(timezone.utc)) != reference:
+                raise RuntimeError("Alpha fallback crossed the pre-open window")
+
+        def ready(symbol):
+            check_window()
+            try:
+                return self.market.ensure_alpha_entry_reference(symbol, market, reference, now)
+            except SymbolNotFoundError:
+                # Not permanent ineligibility: retry in the next ranking cycle.
+                return False
+
+        # Preserve the existing, independently audited terminal-event repair.
+        check_window()
+        recovery = self.alpha_repo.recover_inactive(market, reference)
+        if recovery["status"] != "healthy":
+            self.logger.info("Alpha %s vacancy recovery: %s", market, recovery)
+            return self.ALPHA_SIZE
+
+        retained = []
+        selected = []
+        skipped = []
+        with priority_market_data():
+            for symbol in current:
+                if not ready(symbol):
+                    retained.append(symbol)
+            selected.extend(retained)
+            for rank, symbol in enumerate(ranked, 1):
+                if len(selected) == self.ALPHA_SIZE:
+                    break
+                if symbol in selected:
+                    continue
+                if symbol in current or ready(symbol):
+                    selected.append(symbol)
+                else:
+                    skipped.append((rank, symbol))
+        check_window()
+        self.logger.info("Alpha %s ranked fallback: missing_entry_references=%s; "
+                         "retained_missing_exit_references=%s; selected=%s",
+                         market, skipped, retained, selected)
+        if len(selected) != self.ALPHA_SIZE:
+            raise RuntimeError("Alpha fallback lacks 15 feasible holdings; last portfolio preserved")
+        if set(selected) == set(current):
+            return self.ALPHA_SIZE
+        return self.alpha_repo.reconcile_ranked_fallback(
+            market, current, ranked, selected, reference,
+            session_close(market, reference).isoformat(), generation.isoformat())
 
     def reconcile_all(self) -> Dict[str, int]:
         """Reconcile both supported markets and return resulting sizes.

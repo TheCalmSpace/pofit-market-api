@@ -87,9 +87,15 @@ def test_no_completed_bar_never_writes_quote():
 @pytest.mark.parametrize("market", ["IN", "US"])
 def test_retry_reuses_persisted_ranking_and_skips_if_already_rebalanced(market):
     from app import scheduler
-    stamp = datetime.now(timezone.utc).isoformat()
+    now = datetime(2026, 12, 30, 3, 15 if market == "IN" else 0, tzinfo=timezone.utc)
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+    stamp = now.isoformat()
     picks = [{**row, "generated_at": stamp} for row in rows(market)]
-    with patch.object(scheduler, "coordinated_automation", return_value=True), \
+    with patch.object(scheduler, "datetime", FixedClock), \
+            patch.object(scheduler, "coordinated_automation", return_value=True), \
             patch.object(scheduler, "DailyTopPicksService") as daily, \
             patch.object(scheduler, "AlphaPortfolioService") as alpha:
         daily.return_value.get_country.return_value = picks

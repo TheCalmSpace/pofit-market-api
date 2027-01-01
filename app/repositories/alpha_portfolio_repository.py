@@ -28,6 +28,21 @@ class AlphaPortfolioRepository:
             raise RuntimeError("Atomic Alpha rebalance did not return 15 holdings")
         return response.data
 
+    def reconcile_ranked_fallback(self, market, expected, ranked, selected, reference, cutoff, generation):
+        """One transaction; never fall back to individual row writes."""
+        result = supabase.rpc("reconcile_alpha_portfolio_ranked_fallback", {
+            "p_market": market,
+            "p_expected_symbols": expected,
+            "p_ranked_symbols": ranked,
+            "p_selected_symbols": selected,
+            "p_reference_date": reference,
+            "p_reference_cutoff": cutoff,
+            "p_generated_at": generation,
+        }).execute().data
+        if result != 15:
+            raise RuntimeError("Atomic ranked Alpha fallback did not retain 15 holdings")
+        return result
+
     def recover_inactive(self, market, reference_date):
         """Atomic vacancy-only recovery; no direct portfolio/history writes."""
         response = supabase.rpc("recover_inactive_alpha_holdings", {

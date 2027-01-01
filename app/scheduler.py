@@ -216,7 +216,10 @@ def retry_daily_rankings(market: str):
 			return
 		if {row["symbol"] for row in alpha.alpha_repo.get_all(market)} == {row["symbol"] for row in rows[:15]}:
 			return
-		alpha.reconcile_verified_market(market, rows)
+		if now.time() >= time(*_RANKING_RETRY_TIMES[market][-1]):
+			alpha.reconcile_ranked_fallback(market, rows)
+		else:
+			alpha.reconcile_verified_market(market, rows)
 		logger.info("Alpha %s retry completed", market)
 	except Exception:
 		logger.exception("Alpha %s retry deferred; last valid portfolio preserved", market)
