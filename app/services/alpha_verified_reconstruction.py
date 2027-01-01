@@ -272,6 +272,9 @@ def reconstruct_us_inception_without_cprx(official, events, prices):
             "initial_valid_holdings_count": len(original) - 1,
             "portfolio_nav": latest["portfolio_nav"], "benchmark_nav": latest["benchmark_nav"],
             "original_portfolio_nav": (original_latest["portfolio_nav"] if original_latest else None),
+            # Preserve the already-audited daily NAV series in memory for
+            # aligned rolling windows. No additional provider or DB reads.
+            "rebalanced": result["rebalanced"], "original": result["original"],
             "price_basis": result["price_basis"],
             **({"awaiting_through": result["awaiting_through"]} if result.get("awaiting_through") else {})}
 
@@ -323,6 +326,8 @@ def independent_us_benchmark(sessions, closes):
         "daily_complete": True, "omitted_special_sessions": [],
         "price_basis": "unadjusted_close_price_return",
         "benchmark_nav": 100.0 * float(closes[available[-1]]) / float(closes[available[0]]),
+        "benchmark_rows": [{"date": day, "benchmark_nav": 100.0 * float(closes[day]) / float(closes[available[0]])}
+                           for day in available],
     }
     if available[-1] != sessions[-1]:
         report["awaiting_through"] = sessions[-1]

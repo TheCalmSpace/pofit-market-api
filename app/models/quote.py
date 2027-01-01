@@ -35,6 +35,8 @@ class AlphaPerformanceReportResponse(BaseModel):
 	period_label: Optional[str] = None
 	hypothetical: Optional[bool] = None
 	excluded_symbols: Optional[List[str]] = None
+	reconstruction_method: Optional[str] = None
+	initial_valid_holdings_count: Optional[int] = None
 	daily_complete: Optional[bool] = None
 	omitted_special_sessions: Optional[List[str]] = None
 	price_basis: Optional[str] = None

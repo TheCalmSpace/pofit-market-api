@@ -17,6 +17,13 @@ _reports = {}
 ROLLING_MONTHS = {"1m": 1, "3m": 3, "6m": 6, "1y": 12}
 
 
+def _lookback_date(end, months):
+    last_date = date.fromisoformat(end)
+    year, month = divmod(last_date.year * 12 + last_date.month - 1 - months, 12)
+    month += 1
+    return date(year, month, min(last_date.day, monthrange(year, month)[1])).isoformat()
+
+
 def _window(result, period, basket):
     """Use real, aligned closing NAVs; never shorten an advertised period."""
     rows = result.get(basket, {}).get("rows", [])
@@ -30,10 +37,7 @@ def _window(result, period, basket):
         months = ROLLING_MONTHS.get(period)
         if months is None:
             return None
-        last_date = date.fromisoformat(result["end"])
-        year, month = divmod(last_date.year * 12 + last_date.month - 1 - months, 12)
-        month += 1
-        target = date(year, month, min(last_date.day, monthrange(year, month)[1])).isoformat()
+        target = _lookback_date(result["end"], months)
         if target < result["start"]:
             return None
         # Use the last completed close on or before the calendar lookback.
@@ -163,11 +167,15 @@ def _pending_forward(result):
 
 
 RECONSTRUCTED_PERIOD = "reconstructed-inception"
+RECONSTRUCTED_MONTH = "reconstructed-1m"
 RECONSTRUCTED_LABEL = "Reconstructed US Alpha since inception (CPRX excluded; recorded rebalances)"
+RECONSTRUCTED_MONTH_LABEL = "Reconstructed US Alpha — 1 month (CPRX excluded; recorded rebalances)"
 
 
-def build_reconstructed_report(result):
+def build_reconstructed_report(result, period=RECONSTRUCTED_PERIOD):
     """Publish the independently verified counterfactual only under its own label."""
+    if period not in (RECONSTRUCTED_PERIOD, RECONSTRUCTED_MONTH):
+        return None
     if (result.get("market") != "US" or result.get("period") != RECONSTRUCTED_PERIOD
             or result.get("status") != "calculated" or result.get("hypothetical") is not True
             or result.get("excluded_symbols") != ["CPRX"] or result.get("daily_complete") is not True
@@ -178,16 +186,32 @@ def build_reconstructed_report(result):
             or result.get("initial_valid_holdings_count", 0) < 1
             or result.get("initial_holdings_count") != result["initial_valid_holdings_count"] + 1):
         return None
-    nav, benchmark = result.get("portfolio_nav"), result.get("benchmark_nav")
+    if period == RECONSTRUCTED_MONTH:
+        window = _window(result, "1m", "rebalanced")
+        if window is None:
+            return None
+        original_window = _window(result, "1m", "original")
+        if original_window and (original_window["start"] != window["start"]
+                or not isclose(original_window["benchmark_nav"], window["benchmark_nav"], abs_tol=1e-9)):
+            original_window = None
+        nav, benchmark = window["portfolio_nav"], window["benchmark_nav"]
+        original = original_window["portfolio_nav"] if original_window else None
+        date_start = window["start"]
+    else:
+        nav, benchmark = result.get("portfolio_nav"), result.get("benchmark_nav")
+        original = result.get("original_portfolio_nav")
+        date_start = result["start"]
     if not all(isinstance(v, (int, float)) and isfinite(v) and v > 0 for v in (nav, benchmark)):
         return None
-    original = result.get("original_portfolio_nav")
     original = original if isinstance(original, (int, float)) and isfinite(original) and original > 0 else None
-    warning = RECONSTRUCTED_LABEL + " — hypothetical historical performance, not an actual inception return."
+    label = RECONSTRUCTED_MONTH_LABEL if period == RECONSTRUCTED_MONTH else RECONSTRUCTED_LABEL
+    warning = label + (" — hypothetical historical performance, not an actual inception return."
+                       if period == RECONSTRUCTED_PERIOD else
+                       " — hypothetical historical performance, not an actual portfolio return.")
     if result.get("awaiting_through"):
         warning += f" Verified closes through {result['end']}; awaiting {result['awaiting_through']}."
     return {
-        "market": "US", "period": RECONSTRUCTED_PERIOD, "period_label": RECONSTRUCTED_LABEL,
+        "market": "US", "period": period, "period_label": label,
         "status": "available", "benchmark": BENCHMARKS["US"], "hypothetical": True,
         "excluded_symbols": ["CPRX"], "portfolio_return": nav / 100 - 1,
         "benchmark_return": benchmark / 100 - 1, "alpha": nav - benchmark,
@@ -199,7 +223,7 @@ def build_reconstructed_report(result):
         "original_portfolio_return": original / 100 - 1 if original is not None else None,
         "original_alpha": original - benchmark if original is not None else None,
         "original_holdings_count": result["initial_valid_holdings_count"] if original is not None else None,
-        "as_of": session_close("US", result["end"]).isoformat(), "date_start": result["start"],
+        "as_of": session_close("US", result["end"]).isoformat(), "date_start": date_start,
         "date_end": result["end"], "daily_complete": True, "omitted_special_sessions": [],
         "price_basis": result["price_basis"], "verified_cumulative": False,
         "reason": "Reconstructed equal-weight-at-rebalance portfolio using recorded membership changes and "
@@ -209,7 +233,7 @@ def build_reconstructed_report(result):
     }
 
 
-def build_us_inception_benchmark_report(result):
+def build_us_inception_benchmark_report(result, period="since-inception"):
     """Publish the verified index independently of the unavailable portfolio."""
     result = result.get("benchmark_audit", result)
     if not isinstance(result, dict):
@@ -225,11 +249,26 @@ def build_us_inception_benchmark_report(result):
     nav = result.get("benchmark_nav")
     if not isinstance(nav, (int, float)) or not isfinite(nav) or nav <= 0:
         return None
+    start = result["start"]
+    if period == "1m":
+        target = _lookback_date(result["end"], 1)
+        rows = result.get("benchmark_rows", [])
+        if target < start or not rows or rows[-1]["date"] != result["end"]:
+            return None
+        anchor = next((row for row in reversed(rows) if row["date"] <= target), None)
+        if anchor is None or anchor["date"] >= result["end"]:
+            return None
+        first = anchor["benchmark_nav"]
+        if not isinstance(first, (int, float)) or not isfinite(first) or first <= 0:
+            return None
+        nav, start = 100 * nav / first, anchor["date"]
+    elif period != "since-inception":
+        return None
     warning = (f"Index coverage is verified through {result['end']}; "
                f"awaiting complete closes through {result['awaiting_through']}."
                if result.get("awaiting_through") else None)
     return {
-        "market": "US", "period": "since-inception", "status": "not_available",
+        "market": "US", "period": period, "status": "not_available",
         "benchmark": BENCHMARKS["US"], "benchmark_status": "available",
         "coverage_warning": warning,
         "benchmark_only": True, "benchmark_nav": nav,
@@ -237,10 +276,14 @@ def build_us_inception_benchmark_report(result):
         "portfolio_return": None, "portfolio_nav": None, "alpha": None,
         "excess_return": None, "holdings_count": 0, "verified_cumulative": False,
         "as_of": session_close("US", result["end"]).isoformat(),
-        "date_start": result["start"], "date_end": result["end"],
+        "date_start": start, "date_end": result["end"],
         "price_basis": result["price_basis"],
-        "reason": "Original US portfolio is incomplete: CPRX ceased trading before inception. "
-                  "The NASDAQ Composite return is independently verified; no historical Alpha is claimed.",
+        "reason": ("Original US portfolio is incomplete: CPRX ceased trading before inception. "
+                   if period == "since-inception" else
+                   "A full month of verified forward US portfolio history is not yet available. ")
+                  + ("The NASDAQ Composite return is independently verified; no historical Alpha is claimed."
+                     if period == "since-inception" else
+                     "The NASDAQ Composite return is independently verified; no actual Alpha is claimed."),
     }
 
 
@@ -258,9 +301,14 @@ def record_verified_audit(market, result):
             report = build_us_forward_report(verified, period)
             if report:
                 reports[period] = report
-        hypothetical = build_reconstructed_report(result.get("reconstructed_inception", {}))
-        if hypothetical:
-            reports[RECONSTRUCTED_PERIOD] = hypothetical
+        if "1m" not in reports:
+            monthly_index = build_us_inception_benchmark_report(result, "1m")
+            if monthly_index:
+                reports["1m"] = monthly_index
+        for period in (RECONSTRUCTED_PERIOD, RECONSTRUCTED_MONTH):
+            hypothetical = build_reconstructed_report(result.get("reconstructed_inception", {}), period)
+            if hypothetical:
+                reports[period] = hypothetical
         _reports["US"] = reports
         return
     verified = result.get("latest_verified", result)
@@ -269,15 +317,21 @@ def record_verified_audit(market, result):
                         if (report := build_verified_report(market, verified, period)) is not None}
 
 
-def get_verified_report(market, period):
-    report = _reports.get(market, {}).get(period)
+def get_verified_reports(market, periods):
+    snapshot = _reports.get(market, {})
+    return [get_verified_report(market, period, snapshot=snapshot) for period in periods]
+
+
+def get_verified_report(market, period, *, snapshot=None):
+    report = (_reports.get(market, {}) if snapshot is None else snapshot).get(period)
     if report is not None:
         return deepcopy(report)
     if market == "US" and period == FORWARD_PERIOD:
         return _pending_forward({})
-    if market == "US" and period == RECONSTRUCTED_PERIOD:
+    if market == "US" and period in (RECONSTRUCTED_PERIOD, RECONSTRUCTED_MONTH):
         return {
-            "market": "US", "period": RECONSTRUCTED_PERIOD, "period_label": RECONSTRUCTED_LABEL,
+            "market": "US", "period": period,
+            "period_label": RECONSTRUCTED_MONTH_LABEL if period == RECONSTRUCTED_MONTH else RECONSTRUCTED_LABEL,
             "status": "not_available", "benchmark": BENCHMARKS["US"], "hypothetical": True,
             "excluded_symbols": ["CPRX"], "portfolio_return": None, "benchmark_return": None,
             "alpha": None, "excess_return": None, "as_of": datetime.now(timezone.utc).isoformat(),

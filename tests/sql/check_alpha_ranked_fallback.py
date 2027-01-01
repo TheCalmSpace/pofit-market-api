@@ -10,7 +10,7 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SQL = (ROOT / "scripts/alpha_ranked_fallback.sql").read_text()
+SQL = (ROOT / "supabase/migrations/20270101062512_alpha_ranked_fallback_service_only.sql").read_text()
 FIXTURE = (Path(__file__).parent / "alpha_ranked_fallback_fixture.sql").read_text()
 SIGNATURE = "public.reconcile_alpha_portfolio_ranked_fallback(text,text[],text[],text[],date,timestamptz,timestamptz)"
 

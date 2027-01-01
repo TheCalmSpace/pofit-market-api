@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Query
 
@@ -9,7 +9,7 @@ from app.repositories.alpha_history_repository import AlphaHistoryRepository
 from app.services.performance_service import PerformanceService
 from app.services.automation_mode import coordinated_automation
 from app.services.alpha_score_view import with_latest_scores
-from app.services.alpha_verified_reporting import get_verified_report
+from app.services.alpha_verified_reporting import get_verified_report, get_verified_reports
 from app.repositories.stock_data_repository import StockDataRepository
 import logging
 from app.core.supabase import supabase
@@ -63,7 +63,7 @@ def history(market: Optional[str] = None, limit: int = 200):
 
 
 def _public_performance_report(market: str, period: str) -> dict:
-    if coordinated_automation() or period in {"verified-forward", "reconstructed-inception"}:
+    if coordinated_automation() or period in {"verified-forward", "reconstructed-inception", "reconstructed-1m"}:
         return get_verified_report(market, period)
     return PerformanceService().report_performance(market, period)
 
@@ -83,7 +83,7 @@ def _build_performance_summary(market: str, period: str = "since-inception") -> 
 	"""
 	market = (market or "").upper()
 	report = _public_performance_report(market, period)
-	coordinated = coordinated_automation() or period in {"verified-forward", "reconstructed-inception"}
+	coordinated = coordinated_automation() or period in {"verified-forward", "reconstructed-inception", "reconstructed-1m"}
 	snapshot = {} if coordinated else (perf_repo.get_latest(market) or {})
 
 	portfolio_pct = report.get("portfolio_return")
@@ -143,7 +143,7 @@ def _build_performance_summary(market: str, period: str = "since-inception") -> 
 			"reconstruction_method": report.get("reconstruction_method"),
 			"initial_valid_holdings_count": report.get("initial_valid_holdings_count"),
 			"period_label": report.get("period_label"),
-		} if period == "reconstructed-inception" else {}),
+		} if period in {"reconstructed-inception", "reconstructed-1m"} else {}),
 		**({"forward_performance": _build_performance_summary("US", "verified-forward"),
 		    "reconstructed_inception": _build_performance_summary("US", "reconstructed-inception")}
 		   if coordinated and market == "US" and period == "since-inception" else {}),
@@ -166,7 +166,17 @@ def alpha_performance_report(
 	market: str = Query(..., description="Market code: IN or US"),
 	period: str = Query(
 		...,
-		description="Period: 1m, 3m, 6m, 1y, since-inception, fy2025-26, verified-forward, or reconstructed-inception (last two US only)",
+		description="Period: 1m, 3m, 6m, 1y, since-inception, fy2025-26, verified-forward, reconstructed-inception, or reconstructed-1m (last three US only)",
 	),
 ):
 	return _public_performance_report(market.upper(), period.lower())
+
+@router.get("/performance-periods", response_model=List[AlphaPerformanceReportResponse])
+def alpha_performance_periods(market: Literal["IN", "US"]):
+    """One read for all dashboard periods; keep actual and reconstructed separate."""
+    periods = ["1m", "6m", "1y", "since-inception"]
+    if market == "US":
+        periods.extend(["reconstructed-1m", "reconstructed-inception", "verified-forward"])
+    if coordinated_automation():
+        return get_verified_reports(market, periods)
+    return [_public_performance_report(market, period) for period in periods]
