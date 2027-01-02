@@ -245,9 +245,11 @@ class MarketDataService:
                 # Persist the newly acquired exact bar, not an older or open
                 # session. Future preflights and Alpha NAV recovery can reuse it.
                 if history.store_prices(symbol, [bars[session]], source="yahoo_alpha_daily") != 1:
-                    logger.warning("Alpha %s entry reference %s: verified close write failed for %s",
-                                   market, symbol, session)
-                    return False
+                    # A database write failure is not a provider coverage gap.
+                    # The ranked fallback must defer, not skip this candidate.
+                    raise RuntimeError(
+                        f"Alpha {market} entry reference {symbol}: verified close write failed for {session}"
+                    )
                 closes = {day: bar["close"] for day, bar in bars.items()}
                 break
         if session not in closes:

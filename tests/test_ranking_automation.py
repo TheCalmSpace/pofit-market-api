@@ -107,3 +107,101 @@ def test_retry_reuses_persisted_ranking_and_skips_if_already_rebalanced(market):
         alpha.return_value.alpha_repo.get_all.return_value = picks[:15]
         scheduler.retry_daily_rankings(market)
         alpha.return_value.reconcile_verified_market.assert_called_once()
+
+
+@pytest.mark.parametrize("market", ["IN", "US"])
+@pytest.mark.parametrize("initial", ["stale", "malformed", "missing"])
+def test_final_retry_rebuilds_and_uses_fallback_for_persisted_ranking(market, initial):
+    from app import scheduler
+    now = datetime(2026, 12, 30, 3, 35, tzinfo=timezone.utc) if market == "IN" else datetime(2026, 12, 30, 12, 50, tzinfo=timezone.utc)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    fresh = [{**row, "generated_at": now.isoformat()} for row in rows(market)]
+    before = [] if initial == "missing" else [
+        {**row, "generated_at": "bad timestamp" if initial == "malformed" else "2026-12-29T00:00:00Z"}
+        for row in rows(market)
+    ]
+    with patch.object(scheduler, "datetime", FixedClock), \
+            patch.object(scheduler, "coordinated_automation", return_value=True), \
+            patch.object(scheduler, "DailyTopPicksService") as daily, \
+            patch.object(scheduler, "AlphaPortfolioService") as alpha, \
+            patch.object(scheduler, "_ranking_retry_heartbeat", {}) as heartbeat:
+        daily.return_value.get_country.side_effect = [before, fresh]
+        alpha.return_value.audit_membership.return_value = {"consistent": True}
+        alpha.return_value.alpha_repo.get_all.side_effect = [
+            [{"symbol": f"OLD{i}"} for i in range(15)], fresh[:15]]
+        scheduler.retry_daily_rankings(market)
+        daily.return_value.generate_country.assert_called_once_with(market, refresh_budget=0, quote_refresh_budget=0)
+        alpha.return_value.reconcile_ranked_fallback.assert_called_once_with(market, fresh)
+        alpha.return_value.reconcile_verified_market.assert_not_called()
+        assert heartbeat[market]["status"] == "updated"
+
+
+@pytest.mark.parametrize("market", ["IN", "US"])
+def test_retry_preserves_portfolio_when_rebuild_remains_incomplete(market):
+    from app import scheduler
+    now = datetime(2026, 12, 30, 3, 35, tzinfo=timezone.utc) if market == "IN" else datetime(2026, 12, 30, 12, 50, tzinfo=timezone.utc)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    with patch.object(scheduler, "datetime", FixedClock), \
+            patch.object(scheduler, "coordinated_automation", return_value=True), \
+            patch.object(scheduler, "DailyTopPicksService") as daily, \
+            patch.object(scheduler, "AlphaPortfolioService") as alpha, \
+            patch.object(scheduler, "_ranking_retry_heartbeat", {}) as heartbeat:
+        daily.return_value.get_country.return_value = rows(market, 49)
+        scheduler.retry_daily_rankings(market)
+        daily.return_value.generate_country.assert_called_once()
+        alpha.assert_not_called()
+        assert heartbeat[market]["status"] == "ranking_unavailable"
+
+
+@pytest.mark.parametrize("market,exchange", [("IN", "NSE"), ("US", "NASDAQ")])
+def test_entry_reference_write_failure_is_not_a_missing_provider_price(market, exchange):
+    svc = MarketDataService.__new__(MarketDataService)
+    svc.stock_data_repo, svc.stock_repo, svc.yahoo = MagicMock(), MagicMock(), MagicMock()
+    svc.stock_data_repo.get_quote_data.return_value = {"quote_json": {}}
+    svc.stock_repo.get_by_symbol.return_value = {"exchange": exchange}
+    svc.yahoo.get_historical_prices.return_value.prices = [
+        SimpleNamespace(date=date(2026, 12, 24), close=100)]
+    now = datetime(2026, 12, 28, 2, tzinfo=timezone.utc)
+    with patch("app.services.historical_price_service.HistoricalPriceService") as history:
+        history.return_value.get_verified_session_closes.return_value = {}
+        history.return_value.store_prices.return_value = 0
+        with pytest.raises(RuntimeError, match="verified close write failed"):
+            svc.ensure_alpha_entry_reference("ABC", market, "2026-12-24", now)
+    svc.stock_data_repo.save.assert_not_called()
+
+
+@pytest.mark.parametrize("market", ["IN", "US"])
+def test_rebuild_crossing_final_retry_uses_fallback(market):
+    from datetime import timedelta
+    from app import scheduler
+    final = datetime(2026, 12, 30, 3, 35, tzinfo=timezone.utc) if market == "IN" else datetime(2026, 12, 30, 12, 50, tzinfo=timezone.utc)
+    times = iter([final - timedelta(minutes=1), final, final])
+
+    class MovingClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            now = next(times)
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    fresh = [{**row, "generated_at": final.isoformat()} for row in rows(market)]
+    with patch.object(scheduler, "datetime", MovingClock), \
+            patch.object(scheduler, "coordinated_automation", return_value=True), \
+            patch.object(scheduler, "DailyTopPicksService") as daily, \
+            patch.object(scheduler, "AlphaPortfolioService") as alpha, \
+            patch.object(scheduler, "_ranking_retry_heartbeat", {}):
+        daily.return_value.get_country.side_effect = [[], fresh]
+        alpha.return_value.audit_membership.return_value = {"consistent": True}
+        alpha.return_value.alpha_repo.get_all.return_value = [{"symbol": f"OLD{i}"} for i in range(15)]
+        scheduler.retry_daily_rankings(market)
+        alpha.return_value.reconcile_ranked_fallback.assert_called_once_with(market, fresh)
+        alpha.return_value.reconcile_verified_market.assert_not_called()

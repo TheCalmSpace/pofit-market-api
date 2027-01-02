@@ -140,7 +140,8 @@ def test_entry_reference_refuses_unpersisted_close(entry_reference_service):
     service, history, now = entry_reference_service
     service.yahoo.get_historical_prices.return_value = _daily_result(("2026-12-30", 100))
     history.store_prices.return_value = 0
-    assert not service.ensure_alpha_entry_reference("SJS", "IN", "2026-12-30", now)
+    with pytest.raises(RuntimeError, match="verified close write failed"):
+        service.ensure_alpha_entry_reference("SJS", "IN", "2026-12-30", now)
     service.yahoo.get_historical_prices.assert_called_once()
     service.stock_data_repo.save.assert_not_called()
 
