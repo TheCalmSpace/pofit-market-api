@@ -30,6 +30,7 @@ _scheduler = scheduler
 _scheduler_started = False
 _score_heartbeat = {}
 _alpha_audit_heartbeat = {}
+_ranking_retry_heartbeat = {}
 logger = logging.getLogger(__name__)
 
 INGESTION_HOUR = int(os.getenv("STOCK_DATA_INGESTION_HOUR", "6"))
@@ -187,42 +188,70 @@ def prepare_alpha_entry_references(market: str):
 		logger.exception("Alpha %s premarket entry reference preparation failed", market)
 
 
-def retry_daily_rankings(market: str):
-	"""Retry a missed/blocked morning cycle before the local market opens.
+def _complete_today_ranking(rows, now):
+	"""Accept only one complete, persisted generation for today's IST date."""
+	try:
+		symbols = [row.get("symbol") for row in rows]
+		if (len(rows) != 50 or not all(isinstance(symbol, str) and symbol.strip()
+				for symbol in symbols) or len({symbol.upper() for symbol in symbols}) != 50
+				or [row.get("rank") for row in rows] != list(range(1, 51))):
+			return False
+		stamps = {row.get("generated_at") for row in rows}
+		if len(stamps) != 1 or None in stamps:
+			return False
+		stamp = datetime.fromisoformat(str(next(iter(stamps))).replace("Z", "+00:00"))
+		return (stamp.tzinfo is not None and stamp <= now
+			and stamp.astimezone(now.tzinfo).date() == now.date())
+	except (TypeError, ValueError, OverflowError):
+		return False
 
-	Reuse today's complete persisted ranking so a retry cannot select a
-	different basket simply because a provider request failed earlier.
+
+def retry_daily_rankings(market: str):
+	"""Retry today's ranking and Alpha before the local market opens.
+
+	A repaired ranking must still go through the final fallback if the final
+	retry is already due. Always re-read the persisted generation; a failed
+	or incomplete rebuild must not result in a membership mutation.
 	"""
 	if not coordinated_automation():
 		return
+	status = "deferred"
 	try:
 		service = DailyTopPicksService()
 		rows = service.get_country(market, limit=50)
 		now = datetime.now(ZoneInfo("Asia/Kolkata"))
-		stamps = {row.get("generated_at") for row in rows}
-		stamp = None
-		if len(stamps) == 1 and None not in stamps:
-			stamp = datetime.fromisoformat(str(next(iter(stamps))).replace("Z", "+00:00"))
-		valid_today = (len(rows) == 50 and len({row.get("symbol") for row in rows}) == 50
-			and [row.get("rank") for row in rows] == list(range(1, 51))
-			and stamp is not None and stamp.tzinfo is not None
-			and stamp.astimezone(now.tzinfo).date() == now.date() and stamp <= now)
-		if not valid_today:
-			(generate_india if market == "IN" else generate_usa)()
-			return
+		if not _complete_today_ranking(rows, now):
+			with priority_market_data():
+				service.generate_country(market, refresh_budget=0, quote_refresh_budget=0)
+			rows = service.get_country(market, limit=50)
+			now = datetime.now(ZoneInfo("Asia/Kolkata"))
+			if not _complete_today_ranking(rows, now):
+				status = "ranking_unavailable"
+				logger.warning("Alpha %s retry deferred; no complete ranking for today", market)
+				return
 		alpha = AlphaPortfolioService()
 		if not alpha.audit_membership(market)["consistent"]:
+			status = "membership_inconsistent"
 			logger.error("Alpha %s retry blocked by membership audit", market)
 			return
-		if {row["symbol"] for row in alpha.alpha_repo.get_all(market)} == {row["symbol"] for row in rows[:15]}:
+		current = {row["symbol"] for row in alpha.alpha_repo.get_all(market)}
+		if current == {row["symbol"] for row in rows[:15]}:
+			status = "already_matched"
 			return
 		if now.time() >= time(*_RANKING_RETRY_TIMES[market][-1]):
 			alpha.reconcile_ranked_fallback(market, rows)
 		else:
 			alpha.reconcile_verified_market(market, rows)
-		logger.info("Alpha %s retry completed", market)
+		new = {row["symbol"] for row in alpha.alpha_repo.get_all(market)}
+		status = "updated" if new != current else "unchanged"
+		logger.info("Alpha %s retry: %s", market, status)
 	except Exception:
-		logger.exception("Alpha %s retry deferred; last valid portfolio preserved", market)
+		logger.exception("Alpha %s retry failed or deferred", market)
+	finally:
+		_ranking_retry_heartbeat[market] = {
+			"status": status,
+			"checked_at": datetime.now(timezone.utc).isoformat(),
+		}
 
 
 def ingest_stock_data():
@@ -302,6 +331,8 @@ def automation_status():
 		result["score_run_usage"] = dict(_score_heartbeat["score_run_usage"])
 	if _alpha_audit_heartbeat:
 		result["alpha_audits"] = dict(_alpha_audit_heartbeat)
+	result["ranking_retries"] = {market: dict(_ranking_retry_heartbeat.get(market, {}))
+		for market in ("IN", "US")}
 	result["egress"] = ledger_usage()
 	return result
 
@@ -359,8 +390,16 @@ def _ranking_retry_schedule(market: str, now: datetime):
 	# the actual market calendar and checks the clock again before writing.
 	earliest = datetime.combine(local.date(), time(*_RANKING_INITIAL_TIMES[market]), tzinfo=zone)
 	latest = datetime.combine(local.date(), time(*_RANKING_RETRY_TIMES[market][-1]), tzinfo=zone)
-	if earliest + timedelta(minutes=5) <= local <= latest - timedelta(minutes=5):
-		options["next_run_time"] = local + timedelta(minutes=2)
+	# A restart just after the last retry must not miss the entire session.
+	# Use the actual exchange timezone (US daylight saving time included).
+	exchange_zone = zone if market == "IN" else ZoneInfo("America/New_York")
+	exchange_date = now.astimezone(exchange_zone).date()
+	opening = datetime.combine(exchange_date, time(9, 15) if market == "IN" else time(9, 30),
+		tzinfo=exchange_zone).astimezone(zone)
+	catch_up = local + timedelta(minutes=2)
+	if (earliest + timedelta(minutes=5) <= local <= latest - timedelta(minutes=5)
+			or latest <= local and catch_up < opening):
+		options["next_run_time"] = catch_up
 	return options
 
 
