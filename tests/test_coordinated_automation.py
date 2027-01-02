@@ -225,13 +225,14 @@ def test_automation_heartbeat_is_read_only(monkeypatch):
     stamp = datetime.now(timezone.utc).isoformat()
     with patch.object(scheduler, "scheduler") as sched, patch.object(
         scheduler, "_score_heartbeat", {"score_run_at": stamp, "score_run_status": "progress"}
-    ), patch.object(scheduler, "ledger_usage", return_value={"status": "available", "today_requests": 12}):
+    ), patch.object(scheduler, "_ranking_retry_heartbeat", {}), patch.object(scheduler, "ledger_usage", return_value={"status": "available", "today_requests": 12}):
         sched.running = True
         sched.get_job.return_value = object()
         report = scheduler.automation_status()
     assert report == {"owner": "oracle", "scheduler_running": True,
                       "score_job_registered": True, "score_run_at": stamp,
                       "score_run_status": "progress",
+                      "ranking_retries": {"IN": {}, "US": {}},
                       "egress": {"status": "available", "today_requests": 12}}
 
 
@@ -282,7 +283,11 @@ def test_ranking_retry_schedule_has_two_premarket_attempts_and_restart_recovery(
     assert (second.hour, second.minute) == late
     restart = initial + timedelta(minutes=5)
     assert _ranking_retry_schedule(market, restart)["next_run_time"] == restart + timedelta(minutes=2)
-    assert "next_run_time" not in _ranking_retry_schedule(market, second + timedelta(minutes=1))
+    restart_after_final = second + timedelta(minutes=1)
+    assert _ranking_retry_schedule(market, restart_after_final)["next_run_time"] == restart_after_final + timedelta(minutes=2)
+    opening = datetime(2026, 12, 31, 9, 15, tzinfo=zone) if market == "IN" else datetime(2026, 12, 31, 20, 0, tzinfo=zone)
+    assert "next_run_time" not in _ranking_retry_schedule(market, opening - timedelta(minutes=1))
+    assert "next_run_time" not in _ranking_retry_schedule(market, opening)
 
 
 def test_us_close_job_also_fills_original_only_holdings():
